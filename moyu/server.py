@@ -89,12 +89,69 @@ def _extract_client_ip(request: web.Request, config: Config):
     return normalize_ip(request.remote or "")
 
 
+def _parse_forwarded_header(raw: str) -> tuple[str, str]:
+    """Parse the first entry of an RFC 7239 ``Forwarded`` header into ``(proto, host)``."""
+    proto = ""
+    host = ""
+    first = raw.split(",", 1)[0]
+    for part in first.split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        key = k.strip().lower()
+        val = v.strip().strip('"').strip()
+        if key == "proto" and val.lower() in ("http", "https"):
+            proto = val.lower()
+        elif key == "host" and val:
+            host = val
+    return proto, host
+
+
+def _has_explicit_port(host: str) -> bool:
+    if host.startswith("["):
+        return "]:" in host
+    return ":" in host
+
+
 def _expected_scheme(request: web.Request, config: Config) -> str:
     if config.trust_proxy:
         proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
         if proto in ("http", "https"):
             return proto
+        fwd_proto, _ = _parse_forwarded_header(request.headers.get("Forwarded", ""))
+        if fwd_proto in ("http", "https"):
+            return fwd_proto
     return "https" if config.tls_enabled else "http"
+
+
+def _expected_origins(request: web.Request, config: Config) -> set[str]:
+    scheme = _expected_scheme(request, config)
+    origins: set[str] = {f"{scheme}://{request.host}"}
+    fwd_proto, fwd_host = _parse_forwarded_header(request.headers.get("Forwarded", ""))
+    xf_proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+
+    if config.trust_proxy:
+        candidates: list[str] = [request.host]
+        xf_host = request.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
+        for h in (xf_host, fwd_host):
+            if h and _is_host_allowed(h, config) and h not in candidates:
+                candidates.append(h)
+
+        xf_port = request.headers.get("X-Forwarded-Port", "").split(",")[0].strip()
+        port_int = int(xf_port) if xf_port.isdecimal() else 0
+        valid_port = 1 <= port_int <= 65535
+        default_port = 443 if scheme == "https" else 80
+
+        for h in candidates:
+            origins.add(f"{scheme}://{h}")
+            if valid_port and port_int != default_port and not _has_explicit_port(h):
+                origins.add(f"{scheme}://{h}:{port_int}")
+    elif not config.tls_enabled:
+        # Allow HTTPS proxy forwarding same exact Host even before MOYU_TRUST_PROXY is enabled
+        if xf_proto == "https" or fwd_proto == "https":
+            origins.add(f"https://{request.host}")
+
+    return origins
 
 
 def _is_host_allowed(host: str, config: Config) -> bool:
@@ -134,20 +191,36 @@ def create_app(config: Config | None = None) -> web.Application:
             raise web.HTTPForbidden()
 
         if not is_ip_allowed(client_ip, cfg.allowed_client_nets):
+            logger.warning("Blocked request from disallowed client IP: %s", client_ip)
             raise web.HTTPForbidden()
         if not _is_host_allowed(request.host, cfg):
+            logger.warning("Blocked request with disallowed Host: %s", request.host)
             raise web.HTTPForbidden()
 
         request["client_ip"] = str(client_ip)
 
         if request.method == "POST":
-            scheme = _expected_scheme(request, cfg)
-            expected_origin = f"{scheme}://{request.host}"
-            if (
-                request.headers.get("Origin") != expected_origin
-                or request.headers.get("X-Moyu") != "1"
-            ):
-                raise web.HTTPForbidden()
+            origin = request.headers.get("Origin", "")
+            expected = _expected_origins(request, cfg)
+            if origin not in expected or request.headers.get("X-Moyu") != "1":
+                logger.warning(
+                    "CSRF/Origin check failed: path=%s origin=%r expected=%s host=%r "
+                    "xf_proto=%r xf_host=%r xf_port=%r x_moyu=%r trust_proxy=%s",
+                    request.path,
+                    origin,
+                    sorted(expected),
+                    request.host,
+                    request.headers.get("X-Forwarded-Proto", ""),
+                    request.headers.get("X-Forwarded-Host", ""),
+                    request.headers.get("X-Forwarded-Port", ""),
+                    request.headers.get("X-Moyu", ""),
+                    cfg.trust_proxy,
+                )
+                return fail(
+                    "请求同源校验失败：如通过反向代理访问，请设置 MOYU_TRUST_PROXY=true "
+                    "并确保反代透传 Host 与 X-Forwarded-Proto 请求头。",
+                    403,
+                )
 
         if request.path not in PUBLIC_PATHS:
             if not accounts.authenticate(request):

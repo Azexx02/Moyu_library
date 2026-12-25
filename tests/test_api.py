@@ -1047,6 +1047,102 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("vault_doc.txt", norm_names)
         self.assertNotIn("public_doc.txt", norm_names)
 
+    async def test_reverse_proxy_origin_checks(self) -> None:
+        # 1. Default HTTP mode (trust_proxy=False, tls_enabled=False) behind HTTPS proxy with same Host
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            cfg_http = Config(
+                host="0.0.0.0",
+                port=8443,
+                allowed_client_nets=(ipaddress.ip_network("127.0.0.0/8"),),
+                state_dir=state,
+                tls_enabled=False,
+                trust_proxy=False,
+                cookie_secure=False,
+            )
+            app_http = create_app(cfg_http)
+            app_http[ACCOUNTS_KEY].create_user("admin", "pw-1", admin=True, editor=True)
+            async with TestClient(TestServer(app_http)) as cli:
+                r_ok = await cli.post(
+                    "/signin",
+                    headers={
+                        "Host": "moyu.example.com",
+                        "Origin": "https://moyu.example.com",
+                        "X-Forwarded-Proto": "https",
+                        "X-Moyu": "1",
+                    },
+                    json={"name": "admin", "pw": "pw-1"},
+                )
+                self.assertEqual(r_ok.status, 200)
+
+                r_bad = await cli.post(
+                    "/signin",
+                    headers={
+                        "Host": "moyu.example.com",
+                        "Origin": "https://evil.example.com",
+                        "X-Forwarded-Proto": "https",
+                        "X-Moyu": "1",
+                    },
+                    json={"name": "admin", "pw": "pw-1"},
+                )
+                self.assertEqual(r_bad.status, 403)
+                body_bad = await r_bad.json()
+                self.assertIn("同源校验失败", body_bad["error"])
+
+        # 2. trust_proxy=True with X-Forwarded-Host and X-Forwarded-Port
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            cfg_proxy = Config(
+                host="0.0.0.0",
+                port=8443,
+                allowed_client_nets=(ipaddress.ip_network("127.0.0.0/8"),),
+                state_dir=state,
+                tls_enabled=False,
+                trust_proxy=True,
+                cookie_secure=True,
+            )
+            app_proxy = create_app(cfg_proxy)
+            app_proxy[ACCOUNTS_KEY].create_user("admin", "pw-1", admin=True, editor=True)
+            async with TestClient(TestServer(app_proxy)) as cli:
+                r1 = await cli.post(
+                    "/signin",
+                    headers={
+                        "Host": "127.0.0.1:8443",
+                        "Origin": "https://moyu.example.com:9443",
+                        "X-Forwarded-Proto": "https",
+                        "X-Forwarded-Host": "moyu.example.com:9443",
+                        "X-Moyu": "1",
+                    },
+                    json={"name": "admin", "pw": "pw-1"},
+                )
+                self.assertEqual(r1.status, 200)
+
+                r2 = await cli.post(
+                    "/signin",
+                    headers={
+                        "Host": "moyu.example.com",
+                        "Origin": "https://moyu.example.com:9443",
+                        "X-Forwarded-Proto": "https",
+                        "X-Forwarded-Port": "9443",
+                        "X-Moyu": "1",
+                    },
+                    json={"name": "admin", "pw": "pw-1"},
+                )
+                self.assertEqual(r2.status, 200)
+
+                r3 = await cli.post(
+                    "/signin",
+                    headers={
+                        "Host": "moyu.example.com",
+                        "Origin": "https://evil.example.com",
+                        "X-Forwarded-Proto": "https",
+                        "X-Moyu": "1",
+                    },
+                    json={"name": "admin", "pw": "pw-1"},
+                )
+                self.assertEqual(r3.status, 403)
+                self.assertIn("同源校验失败", (await r3.json())["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
