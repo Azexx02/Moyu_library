@@ -39,6 +39,50 @@ _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 _HAS_CONTENT_RE = re.compile(r"[A-Za-z0-9\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 _OCR_LANG_RE = re.compile(r"^[A-Za-z0-9_+-]{2,64}$")
+_NEWLINES_RE = re.compile(r"[\r\n]+")
+
+_MT_MIN_INTERVAL: dict[str, float] = {
+    "deeplx": 1.1,
+    "google": 0.6,
+    "baidu": 1.05,
+    "libretranslate": 0.3,
+    "deepl": 0.2,
+    "openai_text": 0.2,
+}
+
+
+def _normalize_single_line(text: str) -> str:
+    return _NEWLINES_RE.sub(" ", text).strip()
+
+
+def _chunk_lines(texts: list[str], max_chars: int = 1200) -> list[list[str]]:
+    chunks: list[list[str]] = []
+    current: list[str] = []
+    cur_len = 0
+    for raw in texts:
+        line = _normalize_single_line(raw)
+        add_len = len(line) + (1 if current else 0)
+        if current and cur_len + add_len > max_chars:
+            chunks.append(current)
+            current = [line]
+            cur_len = len(line)
+        else:
+            current.append(line)
+            cur_len += add_len
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _split_translated_lines(translated_text: str, expected_count: int) -> list[str] | None:
+    cleaned = translated_text.strip("\r\n")
+    lines = cleaned.split("\n")
+    if len(lines) == expected_count:
+        return [s.strip() for s in lines]
+    non_empty = [s.strip() for s in lines if s.strip()]
+    if len(non_empty) == expected_count:
+        return non_empty
+    return None
 
 
 def _clamp(value: float, low: float = 0.0, high: float = 100.0) -> float:
@@ -774,10 +818,16 @@ def _build_vision_prompt(target_lang: str) -> str:
 class TranslationService:
     """Manages multi-engine translation configuration, SQLite cache, and API calls."""
 
+    _mt_min_intervals: dict[str, float] = dict(_MT_MIN_INTERVAL)
+    _retry_delays: tuple[float, ...] = (1.5, 3.0, 5.0)
+
     def __init__(self, db: Database, config: Config) -> None:
         self.db = db
         self.config = config
         self._limit = asyncio.Semaphore(2)
+        self._mt_lock = asyncio.Lock()
+        self._mt_last_ts = 0.0
+        self._inflight_pages: dict[tuple[str, int, str, str], asyncio.Task[dict[str, Any]]] = {}
 
     def get_effective_config(self) -> TranslationConfig:
         engine = self.db.get_setting("translate_engine", self.config.translate_engine).strip().lower()
@@ -961,6 +1011,105 @@ class TranslationService:
         )
         self.db.commit()
 
+    async def _paced_mt_json(
+        self,
+        session: aiohttp.ClientSession,
+        method: str,
+        url: str,
+        provider: str,
+        label: str,
+        *,
+        check_json_code: bool = False,
+        content_type: str | None = "application/json",
+        **kwargs: Any,
+    ) -> Any:
+        min_gap = float(self._mt_min_intervals.get(provider, 0.2))
+        max_attempts = len(self._retry_delays) + 1
+        async with self._mt_lock:
+            for attempt in range(max_attempts):
+                if min_gap > 0.0 and self._mt_last_ts > 0.0:
+                    wait_gap = min_gap - (time.monotonic() - self._mt_last_ts)
+                    if wait_gap > 0.0:
+                        await asyncio.sleep(wait_gap)
+
+                retry_after_raw = ""
+                data: Any = None
+                async with session.request(method, url, **kwargs) as resp:
+                    status = resp.status
+                    retry_after_raw = resp.headers.get("Retry-After", "").strip()
+                    if status in (429, 503):
+                        pass
+                    elif status >= 400:
+                        raise RuntimeError(f"{label}返回错误（HTTP {status}）。")
+                    else:
+                        data = await resp.json(content_type=content_type)
+                self._mt_last_ts = time.monotonic()
+
+                is_rate_limit = status == 429
+                if (
+                    not is_rate_limit
+                    and check_json_code
+                    and isinstance(data, dict)
+                    and data.get("code") == 429
+                ):
+                    is_rate_limit = True
+                    status = 429
+                if (
+                    not is_rate_limit
+                    and provider == "baidu"
+                    and isinstance(data, dict)
+                    and str(data.get("error_code", "")) == "54003"
+                ):
+                    is_rate_limit = True
+                    status = 429
+
+                if is_rate_limit or status == 503:
+                    if attempt + 1 < max_attempts:
+                        delay = self._retry_delays[attempt]
+                        if retry_after_raw:
+                            try:
+                                parsed_ra = float(retry_after_raw)
+                                delay = max(0.5, min(10.0, parsed_ra))
+                            except ValueError:
+                                pass
+                        logger.warning(
+                            "%s returned HTTP %s (attempt %d/%d), retrying in %.1fs",
+                            label,
+                            status,
+                            attempt + 1,
+                            max_attempts,
+                            delay,
+                        )
+                        if delay > 0.0:
+                            await asyncio.sleep(delay)
+                        continue
+                    if is_rate_limit:
+                        raise RuntimeError(
+                            f"{label}触发限流（HTTP 429），已自动重试仍被拒绝，请稍等几秒再试或切换其他翻译源。"
+                        )
+                    raise RuntimeError(f"{label}返回错误（HTTP 503）。")
+
+                return data
+
+        raise RuntimeError(f"{label}返回错误。")
+
+    async def _translate_chunk_batched(
+        self, chunk: list[str], call_single: Any
+    ) -> list[str]:
+        if not chunk:
+            return []
+        if len(chunk) == 1:
+            return [await call_single(chunk[0])]
+        joined = "\n".join(chunk)
+        raw = await call_single(joined)
+        split = _split_translated_lines(raw, len(chunk))
+        if split is not None:
+            return split
+        mid = len(chunk) // 2
+        left = await self._translate_chunk_batched(chunk[:mid], call_single)
+        right = await self._translate_chunk_batched(chunk[mid:], call_single)
+        return left + right
+
     async def _translate_texts_mt(
         self, cfg: TranslationConfig, texts: list[str], target_lang: str
     ) -> list[str]:
@@ -975,14 +1124,24 @@ class TranslationService:
                 headers = {"Content-Type": "application/json"}
                 if cfg.mt_key:
                     headers["Authorization"] = f"Bearer {cfg.mt_key}"
-                out: list[str] = []
-                for text in texts:
+
+                async def _call_deeplx(text: str) -> str:
                     body = {"text": text, "source_lang": "auto", "target_lang": code}
-                    async with session.post(url, headers=headers, json=body) as resp:
-                        if resp.status >= 400:
-                            raise RuntimeError(f"DeepLX 返回错误（HTTP {resp.status}）。")
-                        data = await resp.json()
-                        out.append(str(data.get("data") or "").strip())
+                    data = await self._paced_mt_json(
+                        session,
+                        "POST",
+                        url,
+                        "deeplx",
+                        "DeepLX",
+                        check_json_code=True,
+                        headers=headers,
+                        json=body,
+                    )
+                    return str(data.get("data") or "").strip() if isinstance(data, dict) else ""
+
+                out: list[str] = []
+                for chunk in _chunk_lines(texts, 1200):
+                    out.extend(await self._translate_chunk_batched(chunk, _call_deeplx))
                 return out
 
             if provider == "deepl":
@@ -993,26 +1152,43 @@ class TranslationService:
                     "Content-Type": "application/json",
                 }
                 body = {"text": texts, "target_lang": code}
-                async with session.post(url, headers=headers, json=body) as resp:
-                    if resp.status >= 400:
-                        raise RuntimeError(f"DeepL 返回错误（HTTP {resp.status}）。")
-                    data = await resp.json()
-                    items = data.get("translations", [])
-                    return [str(item.get("text") or "").strip() for item in items]
+                data = await self._paced_mt_json(
+                    session,
+                    "POST",
+                    url,
+                    "deepl",
+                    "DeepL",
+                    headers=headers,
+                    json=body,
+                )
+                items = data.get("translations", []) if isinstance(data, dict) else []
+                return [str(item.get("text") or "").strip() for item in items]
 
             if provider == "libretranslate":
                 url = cfg.mt_base
                 code = map_target_lang(target_lang, "libretranslate")
-                out = []
-                for text in texts:
+
+                async def _call_libre(text: str) -> str:
                     body: dict[str, Any] = {"q": text, "source": "auto", "target": code}
                     if cfg.mt_key:
                         body["api_key"] = cfg.mt_key
-                    async with session.post(url, json=body) as resp:
-                        if resp.status >= 400:
-                            raise RuntimeError(f"LibreTranslate 返回错误（HTTP {resp.status}）。")
-                        data = await resp.json()
-                        out.append(str(data.get("translatedText") or "").strip())
+                    data = await self._paced_mt_json(
+                        session,
+                        "POST",
+                        url,
+                        "libretranslate",
+                        "LibreTranslate",
+                        json=body,
+                    )
+                    return (
+                        str(data.get("translatedText") or "").strip()
+                        if isinstance(data, dict)
+                        else ""
+                    )
+
+                out = []
+                for chunk in _chunk_lines(texts, 1200):
+                    out.extend(await self._translate_chunk_batched(chunk, _call_libre))
                 return out
 
             if provider == "baidu":
@@ -1031,31 +1207,47 @@ class TranslationService:
                     "salt": salt,
                     "sign": sign,
                 }
-                async with session.post(url, data=params) as resp:
-                    if resp.status >= 400:
-                        raise RuntimeError(f"百度翻译返回错误（HTTP {resp.status}）。")
-                    data = await resp.json()
-                    if "error_code" in data:
-                        raise RuntimeError(
-                            f"百度翻译错误 {data['error_code']}: {data.get('error_msg', '')}"
-                        )
-                    results = [str(item.get("dst") or "").strip() for item in data.get("trans_result", [])]
-                    return results
+                data = await self._paced_mt_json(
+                    session,
+                    "POST",
+                    url,
+                    "baidu",
+                    "百度翻译",
+                    data=params,
+                )
+                if isinstance(data, dict) and "error_code" in data:
+                    raise RuntimeError(
+                        f"百度翻译错误 {data['error_code']}: {data.get('error_msg', '')}"
+                    )
+                results = [
+                    str(item.get("dst") or "").strip()
+                    for item in (data.get("trans_result", []) if isinstance(data, dict) else [])
+                ]
+                return results
 
             if provider == "google":
                 url = cfg.mt_base or "https://translate.googleapis.com/translate_a/single"
                 code = map_target_lang(target_lang, "google")
-                out = []
-                for text in texts:
+
+                async def _call_google(text: str) -> str:
                     params = {"client": "gtx", "sl": "auto", "tl": code, "dt": "t", "q": text}
-                    async with session.get(url, params=params) as resp:
-                        if resp.status >= 400:
-                            raise RuntimeError(f"Google 机翻返回错误（HTTP {resp.status}）。")
-                        data = await resp.json(content_type=None)
-                        translated = "".join(
-                            str(seg[0]) for seg in (data[0] or []) if seg and seg[0]
-                        )
-                        out.append(translated.strip())
+                    data = await self._paced_mt_json(
+                        session,
+                        "GET",
+                        url,
+                        "google",
+                        "Google 机翻",
+                        content_type=None,
+                        params=params,
+                    )
+                    translated = "".join(
+                        str(seg[0]) for seg in (data[0] or []) if seg and seg[0]
+                    )
+                    return translated.strip()
+
+                out = []
+                for chunk in _chunk_lines(texts, 1200):
+                    out.extend(await self._translate_chunk_batched(chunk, _call_google))
                 return out
 
             if provider == "openai_text":
@@ -1075,10 +1267,15 @@ class TranslationService:
                     "temperature": 0.1,
                     "messages": [{"role": "user", "content": prompt}],
                 }
-                async with session.post(url, headers=headers, json=body) as resp:
-                    if resp.status >= 400:
-                        raise RuntimeError(f"文本翻译模型返回错误（HTTP {resp.status}）。")
-                    data = await resp.json()
+                data = await self._paced_mt_json(
+                    session,
+                    "POST",
+                    url,
+                    "openai_text",
+                    "文本翻译模型",
+                    headers=headers,
+                    json=body,
+                )
                 raw_content = str(data["choices"][0]["message"]["content"]).strip()
                 fence = _FENCE_RE.search(raw_content)
                 if fence:
@@ -1158,26 +1355,15 @@ class TranslationService:
 
         return parse_translation_blocks(str(content))
 
-    async def translate_page(
+    async def _execute_translate_page(
         self,
         image_bytes: bytes,
         book_key: str,
         page: int,
-        target_lang: str | None = None,
-        force: bool = False,
+        cfg: TranslationConfig,
+        lang: str,
     ) -> dict[str, Any]:
-        cfg = self.get_effective_config()
-        lang = (target_lang or cfg.target_lang).strip() or cfg.target_lang
         engine = cfg.engine
-
-        if not force:
-            cached = self.get_cached(book_key, page, engine, lang)
-            if cached is not None:
-                return {**cached, "cached": True, "target_lang": lang, "engine": engine}
-
-        if not cfg.enabled:
-            raise ValueError("管理员尚未配置当前选中的翻译引擎。")
-
         async with self._limit:
             if engine == "ocr_mt":
                 regions = await asyncio.to_thread(run_local_ocr, image_bytes, cfg.ocr_lang)
@@ -1203,6 +1389,44 @@ class TranslationService:
 
         self.save_cached(book_key, page, engine, lang, result)
         return {**result, "cached": False, "target_lang": lang, "engine": engine}
+
+    async def translate_page(
+        self,
+        image_bytes: bytes,
+        book_key: str,
+        page: int,
+        target_lang: str | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        cfg = self.get_effective_config()
+        lang = (target_lang or cfg.target_lang).strip() or cfg.target_lang
+        engine = cfg.engine
+
+        if not force:
+            cached = self.get_cached(book_key, page, engine, lang)
+            if cached is not None:
+                return {**cached, "cached": True, "target_lang": lang, "engine": engine}
+
+        if not cfg.enabled:
+            raise ValueError("管理员尚未配置当前选中的翻译引擎。")
+
+        if force:
+            return await self._execute_translate_page(image_bytes, book_key, page, cfg, lang)
+
+        inflight_key = (book_key, page, engine, lang)
+        existing = self._inflight_pages.get(inflight_key)
+        if existing is not None:
+            return dict(await existing)
+
+        task = asyncio.create_task(
+            self._execute_translate_page(image_bytes, book_key, page, cfg, lang)
+        )
+        self._inflight_pages[inflight_key] = task
+        try:
+            return dict(await task)
+        finally:
+            if self._inflight_pages.get(inflight_key) is task:
+                self._inflight_pages.pop(inflight_key, None)
 
     async def handle_config(self, request: web.Request) -> web.Response:
         is_admin = bool(request["u"]["admin"])

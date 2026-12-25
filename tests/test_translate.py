@@ -326,6 +326,233 @@ class TestTranslation(unittest.IsolatedAsyncioTestCase):
             finally:
                 db.close()
 
+    async def test_deeplx_batches_multiple_bubbles_into_single_request(self) -> None:
+        import asyncio
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        received: list[str] = []
+
+        async def handle_deeplx(request: web.Request) -> web.Response:
+            body = await request.json()
+            text = body["text"]
+            received.append(text)
+            lines = text.split("\n")
+            return web.json_response(
+                {"code": 200, "data": "\n".join(f"ZH:{ln}" for ln in lines)}
+            )
+
+        app = web.Application()
+        app.router.add_post("/translate", handle_deeplx)
+        with tempfile.TemporaryDirectory() as tmp:
+            async with TestServer(app) as server:
+                db = Database(Path(tmp))
+                try:
+                    svc = TranslationService(db, Config())
+                    svc._mt_min_intervals = {k: 0.0 for k in svc._mt_min_intervals}
+                    svc._retry_delays = (0.0, 0.0)
+                    svc.save_config(
+                        {
+                            "engine": "ocr_mt",
+                            "mt_provider": "deeplx",
+                            "mt_base": str(server.make_url("/translate")),
+                            "target_lang": "简体中文",
+                        }
+                    )
+                    cfg = svc.get_effective_config()
+                    res = await svc._translate_texts_mt(
+                        cfg, ["おはよう", "こんにちは", "ありがとう", "さようなら"], "简体中文"
+                    )
+                    self.assertEqual(len(received), 1)
+                    self.assertEqual(
+                        received[0], "おはよう\nこんにちは\nありがとう\nさようなら"
+                    )
+                    self.assertEqual(
+                        res, ["ZH:おはよう", "ZH:こんにちは", "ZH:ありがとう", "ZH:さようなら"]
+                    )
+                finally:
+                    db.close()
+
+    async def test_deeplx_retries_on_http_429_and_json_429(self) -> None:
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        calls = 0
+
+        async def handle_deeplx(request: web.Request) -> web.Response:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return web.json_response({"code": 429, "message": "too many requests"}, status=429)
+            if calls == 2:
+                return web.json_response({"code": 429, "message": "rate limited"}, status=200)
+            return web.json_response({"code": 200, "data": "早上好"})
+
+        app = web.Application()
+        app.router.add_post("/translate", handle_deeplx)
+        with tempfile.TemporaryDirectory() as tmp:
+            async with TestServer(app) as server:
+                db = Database(Path(tmp))
+                try:
+                    svc = TranslationService(db, Config())
+                    svc._mt_min_intervals = {k: 0.0 for k in svc._mt_min_intervals}
+                    svc._retry_delays = (0.0, 0.0)
+                    svc.save_config(
+                        {
+                            "engine": "ocr_mt",
+                            "mt_provider": "deeplx",
+                            "mt_base": str(server.make_url("/translate")),
+                            "target_lang": "简体中文",
+                        }
+                    )
+                    res = await svc._translate_texts_mt(
+                        svc.get_effective_config(), ["おはよう"], "简体中文"
+                    )
+                    self.assertEqual(res, ["早上好"])
+                    self.assertEqual(calls, 3)
+                finally:
+                    db.close()
+
+    async def test_deeplx_exhausted_429_reports_friendly_error(self) -> None:
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        calls = 0
+
+        async def handle_deeplx(request: web.Request) -> web.Response:
+            nonlocal calls
+            calls += 1
+            return web.json_response({"code": 429}, status=429)
+
+        app = web.Application()
+        app.router.add_post("/translate", handle_deeplx)
+        with tempfile.TemporaryDirectory() as tmp:
+            async with TestServer(app) as server:
+                db = Database(Path(tmp))
+                try:
+                    svc = TranslationService(db, Config())
+                    svc._mt_min_intervals = {k: 0.0 for k in svc._mt_min_intervals}
+                    svc._retry_delays = (0.0, 0.0)
+                    svc.save_config(
+                        {
+                            "engine": "ocr_mt",
+                            "mt_provider": "deeplx",
+                            "mt_base": str(server.make_url("/translate")),
+                            "target_lang": "简体中文",
+                        }
+                    )
+                    with self.assertRaises(RuntimeError) as ctx:
+                        await svc._translate_texts_mt(
+                            svc.get_effective_config(), ["おはよう"], "简体中文"
+                        )
+                    self.assertIn("429", str(ctx.exception))
+                    self.assertIn("限流", str(ctx.exception))
+                    self.assertEqual(calls, 3)
+                finally:
+                    db.close()
+
+    async def test_deeplx_line_mismatch_falls_back_cleanly(self) -> None:
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        received: list[str] = []
+
+        async def handle_deeplx(request: web.Request) -> web.Response:
+            body = await request.json()
+            text = body["text"]
+            received.append(text)
+            if "\n" in text:
+                # Simulate DeepLX collapsing newlines into one line
+                return web.json_response({"code": 200, "data": text.replace("\n", " ")})
+            return web.json_response({"code": 200, "data": f"OK:{text}"})
+
+        app = web.Application()
+        app.router.add_post("/translate", handle_deeplx)
+        with tempfile.TemporaryDirectory() as tmp:
+            async with TestServer(app) as server:
+                db = Database(Path(tmp))
+                try:
+                    svc = TranslationService(db, Config())
+                    svc._mt_min_intervals = {k: 0.0 for k in svc._mt_min_intervals}
+                    svc._retry_delays = (0.0, 0.0)
+                    svc.save_config(
+                        {
+                            "engine": "ocr_mt",
+                            "mt_provider": "deeplx",
+                            "mt_base": str(server.make_url("/translate")),
+                            "target_lang": "简体中文",
+                        }
+                    )
+                    res = await svc._translate_texts_mt(
+                        svc.get_effective_config(), ["a", "b", "c"], "简体中文"
+                    )
+                    self.assertEqual(res, ["OK:a", "OK:b", "OK:c"])
+                    self.assertGreater(len(received), 1)
+                finally:
+                    db.close()
+
+    async def test_translate_page_deduplicates_concurrent_same_page_and_serializes_mt(self) -> None:
+        import asyncio
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        active_mt = 0
+        max_active_mt = 0
+
+        async def handle_deeplx(request: web.Request) -> web.Response:
+            nonlocal active_mt, max_active_mt
+            active_mt += 1
+            max_active_mt = max(max_active_mt, active_mt)
+            await asyncio.sleep(0.05)
+            body = await request.json()
+            active_mt -= 1
+            return web.json_response({"code": 200, "data": f"T:{body['text']}"})
+
+        app = web.Application()
+        app.router.add_post("/translate", handle_deeplx)
+        with tempfile.TemporaryDirectory() as tmp:
+            async with TestServer(app) as server:
+                db = Database(Path(tmp))
+                try:
+                    svc = TranslationService(db, Config())
+                    svc._mt_min_intervals = {k: 0.0 for k in svc._mt_min_intervals}
+                    svc._retry_delays = (0.0, 0.0)
+                    svc.save_config(
+                        {
+                            "engine": "ocr_mt",
+                            "mt_provider": "deeplx",
+                            "mt_base": str(server.make_url("/translate")),
+                            "target_lang": "简体中文",
+                        }
+                    )
+                    ocr_calls = 0
+
+                    def fake_ocr(_raw: bytes, _lang: str):
+                        nonlocal ocr_calls
+                        ocr_calls += 1
+                        return [{"x": 10.0, "y": 10.0, "w": 20.0, "h": 10.0, "orig": f"line{ocr_calls}", "trans": ""}]
+
+                    with mock.patch("moyu.translate.run_local_ocr", side_effect=fake_ocr):
+                        # 1. Two concurrent calls for the same page deduplicate into 1 OCR+MT execution
+                        r1, r2 = await asyncio.gather(
+                            svc.translate_page(_sample_png(), "bk", 1),
+                            svc.translate_page(_sample_png(), "bk", 1),
+                        )
+                        self.assertEqual(ocr_calls, 1)
+                        self.assertEqual(r1["blocks"][0]["trans"], r2["blocks"][0]["trans"])
+
+                        # 2. Two concurrent calls for different pages serialize upstream MT calls
+                        r3, r4 = await asyncio.gather(
+                            svc.translate_page(_sample_png(), "bk", 2),
+                            svc.translate_page(_sample_png(), "bk", 3),
+                        )
+                        self.assertEqual(ocr_calls, 3)
+                        self.assertEqual(max_active_mt, 1)
+                        self.assertTrue(r3["blocks"][0]["trans"].startswith("T:line"))
+                        self.assertTrue(r4["blocks"][0]["trans"].startswith("T:line"))
+                finally:
+                    db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,7 +27,17 @@ let pageTranslations = new Map();
 let showTranslation = true;
 let autoTranslate = false;
 let transStatusTimer = null;
+let autoTransTimer = null;
+let autoTransGen = 0;
 const translatingKeys = new Set();
+
+function cancelAutoTranslateQueue() {
+  if (autoTransTimer) {
+    clearTimeout(autoTransTimer);
+    autoTransTimer = null;
+  }
+  autoTransGen++;
+}
 let privateItems = new Set();
 let privateProgressKeys = new Set();
 let sharedItems = new Set();
@@ -272,6 +282,7 @@ function offline() {
   sourceErrors = [];
   renderSourceFaultBanner();
   autoTranslate = false;
+  cancelAutoTranslateQueue();
   translatingKeys.clear();
   setTransStatus("");
   $("transPanel").hidden = true;
@@ -1772,28 +1783,53 @@ async function translatePageSilent(targetBook, pageNum, force = false) {
   }
 }
 
-async function ensureAutoTranslateForVisible() {
+function ensureAutoTranslateForVisible(immediate = false) {
+  cancelAutoTranslateQueue();
   if (!autoTranslate || !book) return;
+  const gen = autoTransGen;
   const targetBook = book;
-  const pages = getVisiblePages();
-  const pending = pages.filter((p) => !pageTranslations.has(transKey(targetBook[0], p)));
-  if (pending.length) {
-    setTransStatus("自动翻译中…");
-    try {
-      for (const p of pending) {
-        if (!autoTranslate || book !== targetBook) return;
-        await translatePageSilent(targetBook, p, false);
+
+  const runner = async () => {
+    autoTransTimer = null;
+    if (!autoTranslate || book !== targetBook || gen !== autoTransGen) return;
+    const pages = getVisiblePages();
+    const pending = pages.filter((p) => !pageTranslations.has(transKey(targetBook[0], p)));
+    let hadError = false;
+    if (pending.length) {
+      setTransStatus("自动翻译中…");
+      try {
+        for (const p of pending) {
+          if (!autoTranslate || book !== targetBook || gen !== autoTransGen) return;
+          await translatePageSilent(targetBook, p, false);
+        }
+        if (gen === autoTransGen) setTransStatus("已翻译", 2200);
+      } catch (err) {
+        hadError = true;
+        if (gen === autoTransGen) setTransStatus("翻译失败：" + err.message, 4500);
       }
-      setTransStatus("已翻译", 2200);
-    } catch (err) {
-      setTransStatus("翻译失败：" + err.message, 4500);
     }
-  }
-  const nextPage = pages[pages.length - 1] + 1;
-  if (autoTranslate && book === targetBook && nextPage <= targetBook[2]) {
-    if (!pageTranslations.has(transKey(targetBook[0], nextPage))) {
-      translatePageSilent(targetBook, nextPage, false).catch(() => {});
+    const nextPage = pages[pages.length - 1] + 1;
+    if (
+      !hadError &&
+      autoTranslate &&
+      book === targetBook &&
+      gen === autoTransGen &&
+      nextPage <= targetBook[2]
+    ) {
+      if (!pageTranslations.has(transKey(targetBook[0], nextPage))) {
+        try {
+          await translatePageSilent(targetBook, nextPage, false);
+        } catch {
+          // Silently ignore prefetch failures so current page status stays clean.
+        }
+      }
     }
+  };
+
+  if (immediate) {
+    runner();
+  } else {
+    autoTransTimer = setTimeout(runner, 280);
   }
 }
 
@@ -1838,8 +1874,9 @@ $("translateBtn").onclick = () => {
   if (autoTranslate) {
     showTranslation = true;
     updateTransButtons();
-    ensureAutoTranslateForVisible();
+    ensureAutoTranslateForVisible(true);
   } else {
+    cancelAutoTranslateQueue();
     setTransStatus("已关闭自动翻译", 2000);
     updateTransButtons();
   }
@@ -2110,6 +2147,7 @@ function closeBook() {
   $("autoTurn").value = "0";
   cleanupWebtoonObserver();
   autoTranslate = false;
+  cancelAutoTranslateQueue();
   translatingKeys.clear();
   setTransStatus("");
   $("transPanel").hidden = true;
