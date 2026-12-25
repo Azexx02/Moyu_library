@@ -18,6 +18,7 @@ from cryptography.fernet import Fernet
 
 from moyu.config import Config
 from moyu.db import Database
+from moyu.storage import resolve_user_local_roots
 
 SCRYPT_N = 32768
 SCRYPT_R = 8
@@ -78,13 +79,19 @@ class AccountService:
         self.tries: dict[str, list[float]] = collections.defaultdict(list)
 
     def create_user(
-        self, name: str, password: str, admin: bool = False, editor: bool = False
+        self,
+        name: str,
+        password: str,
+        admin: bool = False,
+        editor: bool = False,
+        local_roots: str = "",
     ) -> None:
         salt = os.urandom(16)
         verifier, _ = derive_credentials(password, salt)
         self.db.execute(
-            "INSERT INTO users VALUES(?, ?, ?, ?, ?, 1)",
-            (name, salt, verifier, int(admin), int(editor)),
+            "INSERT INTO users(name, salt, verifier, admin, editor, active, local_roots) "
+            "VALUES(?, ?, ?, ?, ?, 1, ?)",
+            (name, salt, verifier, int(admin), int(editor), local_roots.strip()[:500]),
         )
         self.db.commit()
 
@@ -203,9 +210,7 @@ class AccountService:
 
     def user_info_response(self, session: dict[str, Any]) -> web.Response:
         user = self.get_user(session["name"])
-        root_pairs = self.config.local_root_labels or tuple(
-            (str(p), p) for p in self.config.local_roots
-        )
+        eff_roots, root_pairs = resolve_user_local_roots(user, self.config)
         return web.json_response(
             {
                 "name": session["name"],
@@ -213,7 +218,7 @@ class AccountService:
                 "editor": user["editor"] or user["admin"],
                 "history": self.list_history(session["name"]),
                 "connected": bool(session.get("lib")),
-                "local_roots": [str(p) for p in self.config.local_roots],
+                "local_roots": [str(p) for p in eff_roots],
                 "local_root_items": [
                     {"label": label, "path": str(path)} for label, path in root_pairs
                 ],
@@ -383,20 +388,33 @@ class AccountService:
             if action == "create":
                 if self.get_user(name):
                     return fail("账号已存在。")
+                raw_roots = str(payload.get("local_roots", "")).strip()
+                if len(raw_roots) > 500 or "\x00" in raw_roots:
+                    return fail("本地目录权限配置过长或无效。")
                 salt = os.urandom(16)
                 async with self.auth_limit:
                     verifier, _ = await asyncio.to_thread(
                         derive_credentials, payload["pw"], salt
                     )
                 self.db.execute(
-                    "INSERT INTO users VALUES(?, ?, ?, 0, ?, 1)",
-                    (name, salt, verifier, int(bool(payload.get("editor")))),
+                    "INSERT INTO users(name, salt, verifier, admin, editor, active, local_roots) "
+                    "VALUES(?, ?, ?, 0, ?, 1, ?)",
+                    (name, salt, verifier, int(bool(payload.get("editor"))), raw_roots),
                 )
                 self.db.commit()
-            elif action in ("active", "editor", "admin", "reset", "delete"):
+            elif action in ("active", "editor", "admin", "reset", "delete", "roots"):
                 if not self.get_user(name):
                     return fail("用户不存在。")
-                if action == "reset":
+                if action == "roots":
+                    raw_roots = str(payload.get("local_roots", "")).strip()
+                    if len(raw_roots) > 500 or "\x00" in raw_roots:
+                        return fail("本地目录权限配置过长或无效。")
+                    self.db.execute(
+                        "UPDATE users SET local_roots = ? WHERE name = ?",
+                        (raw_roots, name),
+                    )
+                    self.db.commit()
+                elif action == "reset":
                     salt = os.urandom(16)
                     async with self.auth_limit:
                         verifier, _ = await asyncio.to_thread(
@@ -432,7 +450,8 @@ class AccountService:
             self.db.add_audit(owner, request.get("client_ip", ""), f"admin_{action}", name)
 
         users = self.db.execute(
-            "SELECT name, admin, editor, active FROM users ORDER BY admin DESC, name"
+            "SELECT name, admin, editor, active, COALESCE(local_roots, '') AS local_roots "
+            "FROM users ORDER BY admin DESC, name"
         )
         return web.json_response({"users": [dict(row) for row in users]})
 

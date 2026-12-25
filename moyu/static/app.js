@@ -134,6 +134,9 @@ function setProtocol(proto, clearFields = false) {
   $("savepwLabel").hidden = isLocal;
   $("user").required = isSMB;
   $("localRoots").hidden = !isLocal || !me?.local_roots?.length;
+  $("localTools").hidden = !isLocal || !me?.local_roots?.length;
+  $("mkdirLocalBtn").hidden = !(isLocal && me?.editor && me?.local_roots?.length);
+  if (!isLocal) $("localBrowser").hidden = true;
 
   for (const btn of $("protoTabs").querySelectorAll("button")) {
     btn.classList.toggle("selected", btn.dataset.proto === activeProto);
@@ -167,7 +170,64 @@ function renderLocalRootChips() {
     box.append(chip);
   }
   box.hidden = activeProto !== "local" || !rootItems.length;
+  $("localTools").hidden = activeProto !== "local" || !rootItems.length;
+  $("mkdirLocalBtn").hidden = !(activeProto === "local" && me?.editor && rootItems.length);
 }
+
+async function browseLocal(targetPath) {
+  const box = $("localBrowser");
+  box.hidden = false;
+  box.replaceChildren(make("small", "", "读取目录中…"));
+  try {
+    const q = targetPath ? `?path=${encodeURIComponent(targetPath)}` : "";
+    const res = await request("/local/browse" + q);
+    $("path").value = res.current;
+    box.replaceChildren();
+    const bar = make("div", "bar");
+    bar.append(make("span", "", res.current));
+    if (res.parent) {
+      const up = make("button", "", "‹ 上一级");
+      up.type = "button";
+      up.onclick = () => browseLocal(res.parent);
+      bar.append(up);
+    }
+    const close = make("button", "", "收起");
+    close.type = "button";
+    close.onclick = () => {
+      box.hidden = true;
+    };
+    bar.append(close);
+    box.append(bar);
+    if (!res.dirs?.length) {
+      box.append(make("small", "", "当前目录下没有子文件夹"));
+      return;
+    }
+    for (const d of res.dirs) {
+      const btn = make("button", "", "📁 " + d.name);
+      btn.type = "button";
+      btn.onclick = () => browseLocal(d.path);
+      box.append(btn);
+    }
+  } catch (err) {
+    box.replaceChildren(make("small", "", err.message));
+  }
+}
+
+$("browseLocalBtn").onclick = () => browseLocal($("path").value.trim());
+$("mkdirLocalBtn").onclick = async () => {
+  const parent = $("path").value.trim() || me?.local_roots?.[0] || "";
+  if (!parent) return alert("请先选择或填写上级本地目录。");
+  const name = prompt(`在 ${parent} 下新建子目录名称：`, "");
+  if (!name || !name.trim()) return;
+  try {
+    const res = await request("/local/mkdir", { parent, name: name.trim() });
+    $("path").value = res.path;
+    $("msg").textContent = "";
+    browseLocal(res.path);
+  } catch (err) {
+    $("msg").textContent = err.message;
+  }
+};
 
 $("eye").onclick = () => {
   const p = $("pw");
@@ -1734,6 +1794,7 @@ function resetForm() {
   $("newuser").dataset.reset = "";
   $("nickname").readOnly = false;
   $("allowWrap").hidden = false;
+  $("userRoots").hidden = false;
   $("cancelReset").hidden = true;
   $("userSubmit").textContent = "创建普通账号";
 }
@@ -1751,11 +1812,13 @@ async function users(data) {
       if (u.name === me.name || u.name === "admin") continue;
       const row = document.createElement("div");
       const roleText = !u.active ? "已停用" : u.admin ? "管理员" : u.editor ? "可编辑" : "只读";
-      const nameEl = make("strong", "", u.name + " · " + roleText);
+      const rootHint = u.local_roots ? ` [${u.local_roots}]` : "";
+      const nameEl = make("strong", "", u.name + " · " + roleText + rootHint);
       row.append(nameEl);
 
       const actions = [
         ["editor", u.editor ? "改只读" : "允许编辑"],
+        ["roots", "目录权限"],
         ["admin", u.admin ? "取消管理员" : "设管理员"],
         ["active", u.active ? "停用" : "启用"],
         ["reset", "重置密码"],
@@ -1764,10 +1827,20 @@ async function users(data) {
       for (const [action, label] of actions) {
         const b = make("button", action === "delete" ? "dangerBtn" : "", label);
         b.onclick = () => {
+          if (action === "roots") {
+            const next = prompt(
+              `设置 ${u.name} 可访问的本地目录（必须在 MOYU_LOCAL_ROOTS 范围内；留空则共享全部；支持 名称=路径 逗号分隔）：`,
+              u.local_roots || ""
+            );
+            if (next === null) return;
+            users({ action: "roots", name: u.name, local_roots: next.trim() });
+            return;
+          }
           if (action === "reset") {
             $("nickname").value = u.name;
             $("nickname").readOnly = true;
             $("allowWrap").hidden = true;
+            $("userRoots").hidden = true;
             $("cancelReset").hidden = false;
             $("initial").focus();
             $("newuser").dataset.reset = "1";
@@ -1802,6 +1875,7 @@ $("newuser").onsubmit = (e) => {
     name: $("nickname").value,
     pw: $("initial").value,
     editor: $("allow").checked,
+    local_roots: $("userRoots").value.trim(),
   });
 };
 

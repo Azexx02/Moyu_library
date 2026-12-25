@@ -40,32 +40,39 @@ MoyuWeb/
 
 ---
 
-## 一、Docker 单容器部署（默认推荐）
+## 一、Docker 单容器部署（默认推荐，直接拉取镜像）
+
+无需克隆源码，只需保存 `docker-compose.yml`（及可选 `.env`）：
 
 ```bash
-cp .env.example .env
-# 按需编辑 .env：设置 MOYU_ADMIN_PASSWORD、网段、时区 TZ、翻译引擎等
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 ```
+
+- 默认镜像：`ghcr.io/azexx02/moyu_library:latest`（GitHub Actions 自动构建 `linux/amd64` 与 `linux/arm64` 双架构；首次发布后请在 GitHub Package 设置中将其设为 Public 以便免登录拉取）。
+- 如需从本地源码构建：
+  ```bash
+  docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+  ```
 
 启动后访问：`http://宿主机IP:8443`
 
 - **默认不启用内置 TLS / 自签名证书**：服务直接以 HTTP 提供，适合放在 Nginx/Caddy 等 HTTPS 反向代理之后。反向代理需设置 `MOYU_TRUST_PROXY=true`，并传递 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto`；登录、上传等 POST 请求依赖这些头完成同源校验。Nginx 还需将 `client_max_body_size` 调整到至少 `64m`。
 - **需要应用直接提供 HTTPS**：设置 `MOYU_TLS_ENABLED=true`，首次启动会自动生成自签名证书（可用 `MOYU_CERT_SANS` 添加局域网 IP 或域名）。默认的 HTTP 模式只建议在内网使用，或置于反向代理之后，不要把 8443 端口直接暴露到公网。
-- **本地目录即插即用（支持多个书库源）**：Docker 可以挂载任意多个本地目录：
-  - 方式一（推荐）：在 `docker-compose.yml` 的 `volumes` 下挂载多个路径，例如：
+- **本地目录、网页新建子目录与多用户隔离**：
+  - `MOYU_LOCAL_ROOTS` 是容器内的**全局根目录上限**（可挂载任意多个宿主机目录并支持 `名称=路径` 标签）：
     ```yaml
     volumes:
       - moyu_data:/var/lib/moyu
       - /mnt/disk1/comics:/library/comics
       - /mnt/disk2/docs:/library/docs
     ```
-    然后在 `.env` 中配置带显示名称的根目录（`名称=路径`）：
     ```dotenv
     MOYU_LOCAL_ROOTS=漫画库=/library/comics,文档库=/library/docs
     ```
-    网页选择「本地目录」后会出现对应的快捷按钮，点击即可填入连接（仍保持断开重连的隐私机制）。
-  - 方式二：远程 **SMB / WebDAV** 无需挂载任何 Docker 卷，可在网页端直接连接任意数量的共享目录或不同服务器。
+  - **网页端浏览与新建目录**：选择「本地目录」后点击 **`浏览子目录`** 可逐层进入；有编辑/管理权限的账号可点击 **`＋ 新建目录`** 直接在网页端创建子目录（无需修改 `.env` 或重启容器）。
+  - **多用户目录权限**：管理员可在「管理 → 用户管理」中点击普通账号的 **`目录权限`** 限定其允许访问的子目录（如 `Alice=/library/alice`）；留空则共享全局 `MOYU_LOCAL_ROOTS`。系统始终强制用户目录不得越出全局上限。
+  - **远程 SMB / WebDAV** 无需挂载任何 Docker 卷，可在网页端直接连接任意数量的不同服务器或共享目录。
 - **忘记管理员密码 / 命令行重置**：
   ```bash
   docker exec -it moyu-web python -m moyu.entrypoint reset-password admin

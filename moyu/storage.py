@@ -26,7 +26,7 @@ from typing import Any, Iterator
 from lxml import etree as ET
 
 from moyu.archives import ArchiveHandle, ZIP_EXTS, open_bytes_zip, open_path_archive
-from moyu.config import Config, is_ip_allowed
+from moyu.config import Config, _parse_local_roots, is_ip_allowed
 
 try:
     import smbclient
@@ -109,10 +109,50 @@ def validate_smb_path(path: str, config: Config) -> str:
     return "\\\\" + cleaned
 
 
-def validate_local_path(raw_path: str, config: Config) -> Path:
-    """Validate a local directory path against configured ``MOYU_LOCAL_ROOTS``."""
-    if not config.local_roots:
-        raise ValueError("服务器未启用本地目录（请配置 MOYU_LOCAL_ROOTS）。")
+def resolve_user_local_roots(
+    user_row: Any, config: Config
+) -> tuple[tuple[Path, ...], tuple[tuple[str, Path], ...]]:
+    """Return effective ``(roots, labeled_roots)`` for *user_row* capped by ``config.local_roots``."""
+    global_roots = tuple(r.resolve() for r in config.local_roots)
+    global_labels = config.local_root_labels or tuple(
+        (str(p), p) for p in config.local_roots
+    )
+    if not global_roots:
+        return (), ()
+
+    row_keys = user_row.keys() if hasattr(user_row, "keys") else ()
+    raw_override = (
+        str(user_row["local_roots"] or "").strip() if "local_roots" in row_keys else ""
+    )
+    if user_row["admin"] or not raw_override:
+        return config.local_roots, global_labels
+
+    parsed_roots, parsed_labels = _parse_local_roots(raw_override)
+    allowed_paths: list[Path] = []
+    allowed_labels: list[tuple[str, Path]] = []
+    for label, path_obj in parsed_labels:
+        candidate = path_obj
+        if not candidate.is_absolute() and len(global_roots) == 1:
+            candidate = global_roots[0] / candidate
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if any(resolved == root or resolved.is_relative_to(root) for root in global_roots):
+            allowed_paths.append(candidate)
+            allowed_labels.append((label, candidate))
+    return tuple(allowed_paths), tuple(allowed_labels)
+
+
+def validate_local_path(
+    raw_path: str,
+    config: Config,
+    allowed_roots: tuple[Path, ...] | None = None,
+) -> Path:
+    """Validate a local directory path against *allowed_roots* (defaults to ``MOYU_LOCAL_ROOTS``)."""
+    effective = config.local_roots if allowed_roots is None else allowed_roots
+    if not effective:
+        raise ValueError("当前账号没有可用的本地目录权限。")
 
     cleaned = raw_path.strip()
     if cleaned.lower().startswith("local://"):
@@ -121,7 +161,7 @@ def validate_local_path(raw_path: str, config: Config) -> Path:
         raise ValueError("无效的本地目录路径。")
 
     candidate = Path(cleaned)
-    roots = [root.resolve() for root in config.local_roots]
+    roots = [root.resolve() for root in effective]
     if not candidate.is_absolute():
         if len(roots) == 1:
             candidate = roots[0] / candidate
@@ -134,6 +174,64 @@ def validate_local_path(raw_path: str, config: Config) -> Path:
     if not resolved.exists() or not resolved.is_dir():
         raise ValueError("本地目录不存在或无法访问。")
     return resolved
+
+
+def list_local_subdirs(
+    raw_path: str,
+    config: Config,
+    allowed_roots: tuple[Path, ...],
+) -> dict[str, Any]:
+    """List visible subdirectories under *raw_path* strictly inside *allowed_roots*."""
+    current = validate_local_path(raw_path, config, allowed_roots=allowed_roots)
+    roots = [root.resolve() for root in allowed_roots]
+    parent_candidate = current.parent
+    parent_str = (
+        str(parent_candidate)
+        if parent_candidate != current
+        and any(parent_candidate == r or parent_candidate.is_relative_to(r) for r in roots)
+        else None
+    )
+    dirs: list[dict[str, str]] = []
+    with os.scandir(current) as it:
+        for entry in it:
+            if entry.name.startswith(".") or not entry.is_dir(follow_symlinks=False):
+                continue
+            try:
+                resolved = Path(entry.path).resolve()
+            except OSError:
+                continue
+            if not any(resolved == r or resolved.is_relative_to(r) for r in roots):
+                continue
+            dirs.append({"name": entry.name, "path": str(resolved)})
+    dirs.sort(key=lambda item: item["name"].lower())
+    return {"current": str(current), "parent": parent_str, "dirs": dirs}
+
+
+def create_local_subdir(
+    parent_raw: str,
+    name: str,
+    config: Config,
+    allowed_roots: tuple[Path, ...],
+) -> Path:
+    """Create a new subdirectory inside *parent_raw* strictly within *allowed_roots*."""
+    parent = validate_local_path(parent_raw, config, allowed_roots=allowed_roots)
+    cleaned = name.strip()
+    if (
+        not cleaned
+        or len(cleaned) > 80
+        or cleaned.startswith(".")
+        or cleaned in (".", "..")
+        or "/" in cleaned
+        or "\\" in cleaned
+        or _INVALID_SEGMENT_RE.search(cleaned)
+    ):
+        raise ValueError("目录名称无效（不能包含路径分隔符或特殊字符，且不能以 . 开头）。")
+    target = (parent / cleaned).resolve()
+    roots = [root.resolve() for root in allowed_roots]
+    if target.parent != parent or not any(target.is_relative_to(r) for r in roots):
+        raise ValueError("禁止在允许的根目录之外创建目录。")
+    target.mkdir(exist_ok=False)
+    return target
 
 
 def validate_webdav_url(raw_url: str, config: Config) -> str:
@@ -860,11 +958,12 @@ def create_backend(
     password: str,
     config: Config,
     protocol: str | None = None,
+    allowed_local_roots: tuple[Path, ...] | None = None,
 ) -> StorageBackend:
     """Validate parameters and instantiate the matching StorageBackend."""
     proto = detect_protocol(path, protocol)
     if proto == "local":
-        resolved = validate_local_path(path, config)
+        resolved = validate_local_path(path, config, allowed_roots=allowed_local_roots)
         return LocalBackend(resolved)
     if proto == "webdav":
         url = validate_webdav_url(path, config)

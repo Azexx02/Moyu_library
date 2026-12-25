@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS users(
     verifier BLOB,
     admin INTEGER,
     editor INTEGER,
-    active INTEGER
+    active INTEGER,
+    local_roots TEXT DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS history(
     owner TEXT,
@@ -105,10 +106,15 @@ class Database:
         _safe_chmod(self.path, 0o600)
 
     def _migrate(self) -> None:
+        user_cols = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(users)")
+        }
         cols = {
             row["name"] for row in self.conn.execute("PRAGMA table_info(catalog)")
         }
         with self.conn:
+            if "local_roots" not in user_cols:
+                self.conn.execute("ALTER TABLE users ADD COLUMN local_roots TEXT DEFAULT ''")
             if "title" not in cols:
                 self.conn.execute("ALTER TABLE catalog ADD COLUMN title TEXT DEFAULT ''")
             if "lang" not in cols:

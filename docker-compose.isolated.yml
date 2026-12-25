@@ -9,7 +9,7 @@ services:
     build:
       context: .
       target: office
-    image: moyu-office:latest
+    image: ghcr.io/azexx02/moyu_library-office:latest
     container_name: moyu-office
     network_mode: none
     read_only: true
@@ -32,7 +32,7 @@ services:
     build:
       context: .
       target: web
-    image: moyu-web:web
+    image: ghcr.io/azexx02/moyu_library-web:latest
     container_name: moyu-web
     depends_on:
       moyu-office:

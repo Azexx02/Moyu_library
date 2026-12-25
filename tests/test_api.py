@@ -421,6 +421,63 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(log["event"] == "signin_ok" for log in audit["logs"]))
         self.assertTrue(any(log["event"] == "file_uploaded" for log in audit["logs"]))
 
+    async def test_local_browse_mkdir_and_per_user_root_isolation(self) -> None:
+        alice_dir = self.local_root / "alice"
+        bob_dir = self.local_root / "bob"
+        alice_dir.mkdir()
+        bob_dir.mkdir()
+
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        # Browse root & create subdir via API
+        listing = await self._api(f"/local/browse?path={self.local_root}")
+        self.assertEqual({d["name"] for d in listing["dirs"]}, {"alice", "bob"})
+        created = await self._api(
+            "/local/mkdir", {"parent": str(self.local_root), "name": "shared"}
+        )
+        self.assertTrue(Path(created["path"]).is_dir())
+        # Reject invalid folder name
+        await self._api(
+            "/local/mkdir", {"parent": str(self.local_root), "name": "../escape"}, 400
+        )
+
+        # Create read-only user restricted to alice_dir
+        await self._api(
+            "/admin",
+            {
+                "action": "create",
+                "name": "alice",
+                "pw": "alice-password-1",
+                "editor": False,
+                "local_roots": f"Alice={alice_dir}",
+            },
+        )
+        await self._api("/exit", {})
+        alice_info = await self._api("/signin", {"name": "alice", "pw": "alice-password-1"})
+        self.assertEqual(alice_info["local_roots"], [str(alice_dir)])
+        self.assertEqual(alice_info["local_root_items"][0]["label"], "Alice")
+
+        # Alice can connect to her own folder, cannot connect to bob_dir or root, cannot mkdir
+        await self._api("/connect", {"protocol": "local", "path": str(bob_dir)}, 400)
+        await self._api("/connect", {"protocol": "local", "path": str(self.local_root)}, 400)
+        await self._api("/local/mkdir", {"parent": str(alice_dir), "name": "nope"}, 403)
+        await self._api("/connect", {"protocol": "local", "path": str(alice_dir)})
+        await self._api("/exit", {})
+
+        # Admin restricts alice to bob_dir via action=roots
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        await self._api(
+            "/admin",
+            {"action": "roots", "name": "alice", "local_roots": str(bob_dir)},
+        )
+        # Even if admin accidentally specifies a path outside global roots, ceiling blocks it
+        await self._api(
+            "/admin",
+            {"action": "roots", "name": "alice", "local_roots": str(self.folder / "outside")},
+        )
+        await self._api("/exit", {})
+        alice_info2 = await self._api("/signin", {"name": "alice", "pw": "alice-password-1"})
+        self.assertEqual(alice_info2["local_roots"], [])
+
     async def test_entrypoint_cert_admin_and_cli_reset(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)

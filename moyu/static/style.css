@@ -269,6 +269,45 @@ form input {
   background: var(--sub);
 }
 
+#localTools {
+  display: flex;
+  gap: 8px;
+  margin: 6px 0 4px;
+}
+
+#localTools button {
+  padding: 6px 11px;
+  font-size: 12px;
+}
+
+#localBrowser {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px;
+  margin: 8px 0;
+  background: var(--sub);
+  max-height: 200px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#localBrowser .bar {
+  justify-content: space-between;
+  font-size: 12px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+#localBrowser button {
+  text-align: left;
+  padding: 5px 8px;
+  font-size: 12px;
+  border: 0;
+  background: var(--paper);
+}
+
 #msg,
 .warn {
   font-size: 14px;

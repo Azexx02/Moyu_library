@@ -90,6 +90,11 @@
         <button id="forget" type="button">删除记录</button>
       </div>
       <div id="localRoots" hidden></div>
+      <div id="localTools" hidden>
+        <button type="button" id="browseLocalBtn">浏览子目录</button>
+        <button type="button" id="mkdirLocalBtn" hidden>＋ 新建目录</button>
+      </div>
+      <div id="localBrowser" hidden></div>
       <label id="pathLabel">共享路径<input id="path" required spellcheck="false" placeholder="\\192.168.1.100\共享目录\漫画"></label>
       <label id="userLabel">用户名<input id="user" autocomplete="username" placeholder="输入账号"></label>
       <label id="pwLabel">密码<span class="pass"><input id="pw" type="password" autocomplete="current-password" placeholder="输入账号密码"><button type="button" id="eye">显示</button></span></label>
@@ -317,6 +322,7 @@
       <form id="newuser">
         <input id="nickname" required placeholder="新账号" autocomplete="off" maxlength="40">
         <input type="password" id="initial" autocomplete="new-password" required minlength="10" placeholder="初始密码，至少 10 个字符">
+        <input id="userRoots" placeholder="可选：限定本地目录（留空则共享全部，如 漫画=/library/a）" maxlength="500">
         <label class="check" id="allowWrap"><input type="checkbox" id="allow">允许编辑并同步文件</label>
         <div class="bar formActions">
           <button type="button" id="cancelReset" hidden>取消重置</button>

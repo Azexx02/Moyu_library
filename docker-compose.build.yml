@@ -1,0 +1,8 @@
+# 本地源码构建覆盖文件：
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+
+services:
+  moyu:
+    build:
+      context: .
+      target: all-in-one

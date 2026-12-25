@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install system packages (LibreOffice + CJK fonts)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libreoffice-writer fonts-noto-cjk
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Syntax check Python and JavaScript
+        run: |
+          python -m py_compile $(find moyu deploy scripts tests -name '*.py')
+          node --check moyu/static/app.js
+          node --check moyu/static/sw.js
+
+      - name: Verify SHA256SUMS
+        run: python deploy/systemd/install.py --check
+
+      - name: Run unittest suite
+        run: python -m unittest discover -s tests -v

@@ -1,14 +1,12 @@
-# 默认单容器一体化部署方案（内置 LibreOffice 与中文字体，宿主机无需额外安装）
-# 使用前可复制 .env.example 为 .env 并按需调整配置：
-#   cp .env.example .env
-#   docker compose up -d --build
+# 默认单容器一体化部署方案（内置 LibreOffice、Tesseract OCR、7zip/bsdtar 与中文字体）
+# 直接拉取 GHCR 镜像即可启动，无需克隆源码：
+#   docker compose up -d
+# 如需从本地源码构建，请叠加 docker-compose.build.yml：
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 services:
   moyu:
-    build:
-      context: .
-      target: all-in-one
-    image: moyu-web:latest
+    image: ghcr.io/azexx02/moyu_library:latest
     container_name: moyu-web
     ports:
       - "${MOYU_PORT:-8443}:8443"
@@ -33,7 +31,6 @@ services:
       MOYU_WEBDAV_VERIFY_TLS: ${MOYU_WEBDAV_VERIFY_TLS:-true}
       MOYU_ALLOWED_HOSTS: ${MOYU_ALLOWED_HOSTS:-}
       MOYU_CERT_SANS: ${MOYU_CERT_SANS:-}
-      # 默认关闭内置 TLS，由反向代理终结 HTTPS；如需直接提供自签名 HTTPS 设为 true
       MOYU_TLS_ENABLED: ${MOYU_TLS_ENABLED:-false}
       MOYU_TRUST_PROXY: ${MOYU_TRUST_PROXY:-false}
       MOYU_COOKIE_SECURE: ${MOYU_COOKIE_SECURE:-}

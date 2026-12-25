@@ -20,7 +20,13 @@ from moyu.db import Database
 from moyu.documents import DocumentService
 from moyu.library import DOC_EXTS, Library, configure_smb
 from moyu.shelves import ShelfService
-from moyu.storage import create_backend, detect_protocol
+from moyu.storage import (
+    create_backend,
+    create_local_subdir,
+    detect_protocol,
+    list_local_subdirs,
+    resolve_user_local_roots,
+)
 from moyu.translate import TranslationService
 
 ALLOWED_UPLOAD_EXTS = frozenset(DOC_EXTS + ALL_ARCHIVE_EXTS)
@@ -53,6 +59,8 @@ NO_LIB_PATHS = frozenset(
         "/audit",
         "/profile/export",
         "/profile/import",
+        "/local/browse",
+        "/local/mkdir",
     }
 )
 
@@ -186,15 +194,30 @@ def create_app(config: Config | None = None) -> web.Application:
                 raise ValueError("无效的密码格式。")
 
             # Look up saved password for SMB / WebDAV when omitted
+            eff_local_roots, _ = resolve_user_local_roots(request["u"], cfg)
             if proto in ("smb", "webdav") and not pw and user:
-                tmp_backend = create_backend(raw_path, user, pw or "placeholder", cfg, proto)
+                tmp_backend = create_backend(
+                    raw_path,
+                    user,
+                    pw or "placeholder",
+                    cfg,
+                    proto,
+                    allowed_local_roots=eff_local_roots,
+                )
                 saved_pw = accounts.get_saved_password(
                     request["a"], tmp_backend.root_path, user
                 )
                 tmp_backend.close()
                 pw = saved_pw or ""
 
-            backend = create_backend(raw_path, user, pw, cfg, proto)
+            backend = create_backend(
+                raw_path,
+                user,
+                pw,
+                cfg,
+                proto,
+                allowed_local_roots=eff_local_roots,
+            )
         except Exception as exc:
             msg = str(exc).strip()
             if msg:
@@ -400,6 +423,52 @@ def create_app(config: Config | None = None) -> web.Application:
             logger.warning("Upload failed: %s", type(exc).__name__)
             return fail("上传失败，请检查存储写入权限。", 422)
 
+    async def handle_local_browse(request: web.Request) -> web.Response:
+        eff_roots, _ = resolve_user_local_roots(request["u"], cfg)
+        if not eff_roots:
+            return fail("当前账号没有可用的本地目录权限。", 403)
+        raw_path = request.query.get("path", "").strip()
+        if not raw_path:
+            raw_path = str(eff_roots[0])
+        try:
+            listing = await asyncio.to_thread(
+                list_local_subdirs, raw_path, cfg, eff_roots
+            )
+            return web.json_response(listing)
+        except ValueError as exc:
+            return fail(str(exc), 400)
+        except Exception:
+            return fail("无法读取本地目录。", 422)
+
+    async def handle_local_mkdir(request: web.Request) -> web.Response:
+        if not (request["u"]["admin"] or request["u"]["editor"]):
+            return fail("此账号没有新建目录权限。", 403)
+        eff_roots, _ = resolve_user_local_roots(request["u"], cfg)
+        if not eff_roots:
+            return fail("当前账号没有可用的本地目录权限。", 403)
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("请求体必须是有效的 JSON 对象。")
+            parent = str(payload.get("parent", "")).strip()
+            name = str(payload.get("name", "")).strip()
+            created = await asyncio.to_thread(
+                create_local_subdir, parent, name, cfg, eff_roots
+            )
+            db.add_audit(
+                request["u"]["name"],
+                request.get("client_ip", ""),
+                "local_mkdir",
+                str(created),
+            )
+            return web.json_response({"ok": True, "path": str(created), "name": created.name})
+        except FileExistsError:
+            return fail("同名目录已存在。", 409)
+        except ValueError as exc:
+            return fail(str(exc), 400)
+        except Exception:
+            return fail("创建目录失败，请检查挂载目录写入权限。", 422)
+
     async def reap_sessions(_app: web.Application) -> AsyncIterator[None]:
         async def _loop() -> None:
             while True:
@@ -468,6 +537,8 @@ def create_app(config: Config | None = None) -> web.Application:
             web.get("/audit", accounts.handle_audit),
             web.get("/profile/export", shelves.handle_export),
             web.post("/profile/import", shelves.handle_import),
+            web.get("/local/browse", handle_local_browse),
+            web.post("/local/mkdir", handle_local_mkdir),
             web.get("/download/{kind}/{key}", handle_download),
             web.post("/upload", handle_upload),
             web.post("/signin", accounts.handle_signin),
