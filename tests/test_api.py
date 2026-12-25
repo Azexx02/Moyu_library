@@ -771,12 +771,30 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
         self.assertIn("公开导入", exp_after["shelves"])
         self.assertNotIn("leak", exp_after["progress"])
 
-        # 7. Admin NEVER sees alice's private libraries
+        # 7. Admin NEVER sees alice's private libraries; promoted admin gets NO auto env:admin-home
         await self._api("/exit", {})
         await self._api("/signin", {"name": "admin", "pw": "test-password"})
         adm_libs = await self._api("/libraries?scope=admin")
         self.assertFalse(any(x["is_private"] for x in adm_libs["libraries"]))
         self.assertFalse(any(x["name"] == "我的私密库" for x in adm_libs["libraries"]))
+
+        await self._api(
+            "/admin",
+            {
+                "action": "create",
+                "name": "bob",
+                "pw": "bob-password-1",
+                "editor": True,
+                "auto_home": False,
+            },
+        )
+        await self._api("/admin", {"action": "admin", "name": "bob"})
+        await self._api("/exit", {})
+        bob_info = await self._api("/signin", {"name": "bob", "pw": "bob-password-1"})
+        self.assertTrue(bob_info["admin"])
+        self.assertFalse(any(x["id"] == "env:admin-home" for x in bob_info["libraries"]))
+        self.assertFalse((self.local_root / "bob").exists())
+        await self._api("/connect", {"library_id": "env:admin-home"}, 400)
 
         # 8. Changing normal password rejects matching private pw, preserves private login
         await self._api("/exit", {})

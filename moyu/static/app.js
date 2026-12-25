@@ -2125,6 +2125,7 @@ $("profile").onclick = () => {
   $("settings").showModal();
   loadSessions();
   if (me.admin) {
+    updateAutoHomePreview();
     users({});
     loadAdminLibraries();
     loadTranslateConfig();
@@ -2152,12 +2153,22 @@ $("change").onsubmit = async (e) => {
   }
 };
 
+function updateAutoHomePreview() {
+  const baseRoot = (me?.local_roots?.[0] || "/library").replace(/[\\/]+$/, "");
+  const nick = $("nickname").value.trim();
+  const el = $("autoHomePreview");
+  if (el) el.textContent = `${baseRoot}/${nick || "<用户名>"}`;
+}
+$("nickname").addEventListener("input", updateAutoHomePreview);
+
 function resetForm() {
   $("newuser").reset();
   $("newuser").dataset.reset = "";
   $("nickname").readOnly = false;
   $("allowWrap").hidden = false;
   $("autoHomeWrap").hidden = false;
+  $("autoHome").checked = true;
+  updateAutoHomePreview();
   $("userRoots").hidden = false;
   $("cancelReset").hidden = true;
   $("userSubmit").textContent = "创建普通账号";
@@ -2226,6 +2237,9 @@ async function users(data) {
     if (data.action) {
       $("notice").textContent = "账号设置已更新。";
       resetForm();
+      if (data.action === "create" || data.action === "delete") {
+        loadAdminLibraries();
+      }
     }
   } catch (e) {
     $("notice").textContent = e.message;
@@ -2235,12 +2249,23 @@ async function users(data) {
 $("settings").addEventListener("close", resetForm);
 $("newuser").onsubmit = (e) => {
   e.preventDefault();
+  const isReset = !!$("newuser").dataset.reset;
+  const nick = $("nickname").value.trim();
+  const autoHome = !isReset && $("autoHome").checked;
+  if (autoHome) {
+    const baseRoot = (me?.local_roots?.[0] || "/library").replace(/[\\/]+$/, "");
+    const suggestedPath = `${baseRoot}/${nick || "<用户名>"}`;
+    const ok = confirm(
+      `确认创建账号「${nick}」，并为其生成和绑定默认目录「${suggestedPath}」？\n（若不想生成目录，请先取消勾选该项后再提交）`
+    );
+    if (!ok) return;
+  }
   users({
-    action: $("newuser").dataset.reset ? "reset" : "create",
+    action: isReset ? "reset" : "create",
     name: $("nickname").value,
     pw: $("initial").value,
     editor: $("allow").checked,
-    auto_home: $("autoHome").checked,
+    auto_home: autoHome,
     local_roots: $("userRoots").value.trim(),
   });
 };

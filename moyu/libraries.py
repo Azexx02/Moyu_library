@@ -259,31 +259,30 @@ class LibrarySourceService:
             user_row["admin"]
             and len(env_labels) == 1
             and env_labels[0][0] == str(env_labels[0][1])
-            and _SAFE_USER_RE.match(str(username))
-            and username not in (".", "..")
         ):
-            admin_home = env_labels[0][1] / username
-            if _norm_key(str(admin_home)) not in covered_local:
-                try:
-                    exists = admin_home.exists() and admin_home.is_dir()
-                except OSError:
-                    exists = False
-                items.append(
-                    {
-                        "id": "env:admin-home",
-                        "name": "我的书库",
-                        "protocol": "local",
-                        "path": str(admin_home),
-                        "login": "",
-                        "has_pw": False,
-                        "owner": user_row["name"],
-                        "allowed_users": "",
-                        "is_private": False,
-                        "managed": "env",
-                        "exists": exists,
-                        "can_delete": False,
-                    }
-                )
+            if username == "admin":
+                admin_home = env_labels[0][1] / "admin"
+                if _norm_key(str(admin_home)) not in covered_local:
+                    try:
+                        exists = admin_home.exists() and admin_home.is_dir()
+                    except OSError:
+                        exists = False
+                    items.append(
+                        {
+                            "id": "env:admin-home",
+                            "name": "我的书库",
+                            "protocol": "local",
+                            "path": str(admin_home),
+                            "login": "",
+                            "has_pw": False,
+                            "owner": username,
+                            "allowed_users": "",
+                            "is_private": False,
+                            "managed": "env",
+                            "exists": exists,
+                            "can_delete": False,
+                        }
+                    )
             return items
 
         for idx, (label, path_obj) in enumerate(env_labels):
@@ -330,16 +329,12 @@ class LibrarySourceService:
         cleaned_id = str(library_id or "").strip()
         if cleaned_id == "env:admin-home":
             username = str(user_row["name"] or "").strip()
-            if (
-                not user_row["admin"]
-                or not _SAFE_USER_RE.match(username)
-                or username in (".", "..")
-            ):
+            if not user_row["admin"] or username != "admin":
                 raise ValueError("书库不存在或无访问权限。")
             _env_roots, env_labels = resolve_user_local_roots(user_row, self.config)
             if len(env_labels) != 1 or env_labels[0][0] != str(env_labels[0][1]):
                 raise ValueError("书库不存在或无访问权限。")
-            admin_home = env_labels[0][1] / username
+            admin_home = env_labels[0][1] / "admin"
             return {
                 "id": cleaned_id,
                 "name": "我的书库",
