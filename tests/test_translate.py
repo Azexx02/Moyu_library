@@ -451,6 +451,58 @@ class TestTranslation(unittest.IsolatedAsyncioTestCase):
                 finally:
                     db.close()
 
+    async def test_deeplx_retries_on_http_504_and_json_504(self) -> None:
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        calls = 0
+        always_fail = False
+
+        async def handle_deeplx(request: web.Request) -> web.Response:
+            nonlocal calls
+            calls += 1
+            if always_fail:
+                return web.json_response({"code": 504, "message": "gateway timeout"}, status=504)
+            if calls == 1:
+                return web.json_response({"code": 504, "message": "gateway timeout"}, status=504)
+            if calls == 2:
+                return web.json_response({"code": 504, "message": "upstream timeout"}, status=200)
+            return web.json_response({"code": 200, "data": "你好"})
+
+        app = web.Application()
+        app.router.add_post("/translate", handle_deeplx)
+        with tempfile.TemporaryDirectory() as tmp:
+            async with TestServer(app) as server:
+                db = Database(Path(tmp))
+                try:
+                    svc = TranslationService(db, Config())
+                    svc._mt_min_intervals = {k: 0.0 for k in svc._mt_min_intervals}
+                    svc._retry_delays = (0.0, 0.0)
+                    svc.save_config(
+                        {
+                            "engine": "ocr_mt",
+                            "mt_provider": "deeplx",
+                            "mt_base": str(server.make_url("/translate")),
+                            "target_lang": "简体中文",
+                        }
+                    )
+                    res = await svc._translate_texts_mt(
+                        svc.get_effective_config(), ["Hello"], "简体中文"
+                    )
+                    self.assertEqual(res, ["你好"])
+                    self.assertEqual(calls, 3)
+
+                    always_fail = True
+                    calls = 0
+                    with self.assertRaises(RuntimeError) as ctx:
+                        await svc._translate_texts_mt(
+                            svc.get_effective_config(), ["Hello"], "简体中文"
+                        )
+                    self.assertIn("504", str(ctx.exception))
+                    self.assertEqual(calls, 3)
+                finally:
+                    db.close()
+
     async def test_deeplx_line_mismatch_falls_back_cleanly(self) -> None:
         from aiohttp import web
         from aiohttp.test_utils import TestServer

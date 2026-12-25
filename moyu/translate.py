@@ -1023,8 +1023,10 @@ class TranslationService:
         content_type: str | None = "application/json",
         **kwargs: Any,
     ) -> Any:
+        transient_http = (429, 502, 503, 504)
         min_gap = float(self._mt_min_intervals.get(provider, 0.2))
         max_attempts = len(self._retry_delays) + 1
+        deadline = time.monotonic() + 50.0
         async with self._mt_lock:
             for attempt in range(max_attempts):
                 if min_gap > 0.0 and self._mt_last_ts > 0.0:
@@ -1034,28 +1036,38 @@ class TranslationService:
 
                 retry_after_raw = ""
                 data: Any = None
-                async with session.request(method, url, **kwargs) as resp:
-                    status = resp.status
-                    retry_after_raw = resp.headers.get("Retry-After", "").strip()
-                    if status in (429, 503):
-                        pass
-                    elif status >= 400:
-                        raise RuntimeError(f"{label}返回错误（HTTP {status}）。")
-                    else:
-                        data = await resp.json(content_type=content_type)
+                is_network_err = False
+                status = 0
+                try:
+                    async with session.request(method, url, **kwargs) as resp:
+                        status = resp.status
+                        retry_after_raw = resp.headers.get("Retry-After", "").strip()
+                        if status in transient_http:
+                            pass
+                        elif status >= 400:
+                            raise RuntimeError(f"{label}返回错误（HTTP {status}）。")
+                        else:
+                            data = await resp.json(content_type=content_type)
+                except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
+                    logger.warning("%s network/timeout error: %s", label, type(exc).__name__)
+                    is_network_err = True
+                    status = 504
                 self._mt_last_ts = time.monotonic()
 
                 is_rate_limit = status == 429
                 if (
-                    not is_rate_limit
+                    not is_network_err
                     and check_json_code
                     and isinstance(data, dict)
-                    and data.get("code") == 429
+                    and data.get("code") in transient_http
                 ):
-                    is_rate_limit = True
-                    status = 429
+                    code_val = int(data["code"])
+                    status = code_val
+                    if code_val == 429:
+                        is_rate_limit = True
                 if (
                     not is_rate_limit
+                    and not is_network_err
                     and provider == "baidu"
                     and isinstance(data, dict)
                     and str(data.get("error_code", "")) == "54003"
@@ -1063,19 +1075,19 @@ class TranslationService:
                     is_rate_limit = True
                     status = 429
 
-                if is_rate_limit or status == 503:
-                    if attempt + 1 < max_attempts:
-                        delay = self._retry_delays[attempt]
-                        if retry_after_raw:
-                            try:
-                                parsed_ra = float(retry_after_raw)
-                                delay = max(0.5, min(10.0, parsed_ra))
-                            except ValueError:
-                                pass
+                if is_network_err or status in transient_http:
+                    delay = self._retry_delays[attempt] if attempt < len(self._retry_delays) else 0.0
+                    if retry_after_raw:
+                        try:
+                            parsed_ra = float(retry_after_raw)
+                            delay = max(0.5, min(10.0, parsed_ra))
+                        except ValueError:
+                            pass
+                    if attempt + 1 < max_attempts and time.monotonic() + delay < deadline:
                         logger.warning(
-                            "%s returned HTTP %s (attempt %d/%d), retrying in %.1fs",
+                            "%s returned %s (attempt %d/%d), retrying in %.1fs",
                             label,
-                            status,
+                            "timeout/network error" if is_network_err else f"HTTP {status}",
                             attempt + 1,
                             max_attempts,
                             delay,
@@ -1087,7 +1099,13 @@ class TranslationService:
                         raise RuntimeError(
                             f"{label}触发限流（HTTP 429），已自动重试仍被拒绝，请稍等几秒再试或切换其他翻译源。"
                         )
-                    raise RuntimeError(f"{label}返回错误（HTTP 503）。")
+                    if is_network_err:
+                        raise RuntimeError(
+                            f"{label}请求超时或连接中断，已自动重试仍失败，请检查翻译服务网络状态。"
+                        )
+                    raise RuntimeError(
+                        f"{label}上游超时或暂不可用（HTTP {status}），已自动重试仍失败，请检查服务网络/代理后重试。"
+                    )
 
                 return data
 
