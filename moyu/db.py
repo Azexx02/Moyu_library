@@ -66,6 +66,12 @@ CREATE TABLE IF NOT EXISTS progress(
     is_private INTEGER DEFAULT 0,
     PRIMARY KEY(owner, item)
 );
+CREATE TABLE IF NOT EXISTS private_items(
+    owner TEXT,
+    item TEXT,
+    stamp REAL,
+    PRIMARY KEY(owner, item)
+);
 CREATE TABLE IF NOT EXISTS libraries(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,

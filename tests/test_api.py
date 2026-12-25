@@ -828,6 +828,88 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
         carol_home = next(x for x in carol_info["libraries"] if x["name"] == "我的书库")
         self.assertEqual(carol_home["path"], str(custom_carol.resolve()))
 
+        # 9. Per-item private_items for both a comic and a novel inside a normal library
+        import zipfile
+
+        (shared_dir / "hidden_comic.cbz").write_bytes(b"")
+        with zipfile.ZipFile(shared_dir / "hidden_comic.cbz", "w") as zf:
+            zf.writestr("1.jpg", _sample_jpeg_bytes("blue"))
+        (shared_dir / "hidden_novel.txt").write_bytes(b"secret novel text")
+
+        # Connect normal alice to shared_comics and wait briefly for scan
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "alice", "pw": "alice-normal"})
+        await self._api("/connect", {"library_id": shared_id})
+        for _ in range(20):
+            books_res = await self._api("/books?start=0")
+            if not books_res["busy"]:
+                break
+            await asyncio.sleep(0.05)
+        comic_key = next(b[0] for b in books_res["items"] if b[1] == "hidden_comic.cbz")
+        novel_key = next(b[0] for b in books_res["items"] if b[1] == "hidden_novel.txt")
+
+        # Normal session rejected with 403
+        await self._api("/private-items", {"keys": [comic_key, novel_key], "private": True}, 403)
+
+        # Private session marks both comic & novel private inside normal library
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "alice", "pw": "alice-secret"})
+        await self._api("/connect", {"library_id": shared_id})
+        pm_res = await self._api(
+            "/private-items", {"keys": [comic_key, novel_key], "private": True}
+        )
+        self.assertIn(comic_key, pm_res["private_items"])
+        self.assertIn(novel_key, pm_res["private_items"])
+        await self._api("/progress", {"key": novel_key, "page": 1})
+
+        # Export default excludes, include_private=1 includes
+        exp_no = await self._api("/profile/export")
+        self.assertNotIn("private_items", exp_no)
+        self.assertNotIn(novel_key, exp_no["progress"])
+        exp_yes = await self._api("/profile/export?include_private=1")
+        self.assertIn(comic_key, exp_yes["private_items"])
+        self.assertIn(novel_key, exp_yes["private_items"])
+        self.assertIn(novel_key, exp_yes["progress"])
+
+        # Normal login: both hidden from /books and direct access returns 404
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "alice", "pw": "alice-normal"})
+        await self._api("/connect", {"library_id": shared_id})
+        for _ in range(20):
+            books_after = await self._api("/books?start=0")
+            if not books_after["busy"]:
+                break
+            await asyncio.sleep(0.05)
+        visible_names = [b[1] for b in books_after["items"]]
+        self.assertNotIn("hidden_comic.cbz", visible_names)
+        self.assertNotIn("hidden_novel.txt", visible_names)
+        await self._api(f"/doc/{novel_key}", status=404)
+        resp_img = await self.client.get(f"/image/{comic_key}/0", headers=self.headers)
+        self.assertEqual(resp_img.status, 404)
+        resp_dl = await self.client.get(f"/download/doc/{novel_key}", headers=self.headers)
+        self.assertEqual(resp_dl.status, 404)
+
+        # Private session removes them back out -> visible again in normal login
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "alice", "pw": "alice-secret"})
+        await self._api("/connect", {"library_id": shared_id})
+        unpm_res = await self._api(
+            "/private-items", {"keys": [comic_key, novel_key], "private": False}
+        )
+        self.assertNotIn(comic_key, unpm_res["private_items"])
+        self.assertNotIn(novel_key, unpm_res["private_items"])
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "alice", "pw": "alice-normal"})
+        await self._api("/connect", {"library_id": shared_id})
+        for _ in range(20):
+            books_restored = await self._api("/books?start=0")
+            if not books_restored["busy"]:
+                break
+            await asyncio.sleep(0.05)
+        restored_names = [b[1] for b in books_restored["items"]]
+        self.assertIn("hidden_comic.cbz", restored_names)
+        self.assertIn("hidden_novel.txt", restored_names)
+
         # 8. Changing normal password rejects matching private pw, preserves private login
         await self._api("/exit", {})
         await self._api("/signin", {"name": "alice", "pw": "alice-normal"})

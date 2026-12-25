@@ -56,6 +56,7 @@ NO_LIB_PATHS = frozenset(
         "/password",
         "/forget",
         "/private-password",
+        "/private-items",
         "/libraries",
         "/libraries/delete",
         "/translate/config",
@@ -339,26 +340,41 @@ def create_app(config: Config | None = None) -> web.Application:
         except ValueError:
             return fail("无效的分页参数。", 400)
         owner = request["u"]["name"]
-        include_private = bool(
-            request["a"].get("private_mode") and request["a"].get("lib_private")
-        )
-        batch = lib.items[start:]
+        private_mode = bool(request["a"].get("private_mode"))
+        include_private = bool(private_mode and request["a"].get("lib_private"))
+        priv_keys = shelves.private_item_keys(owner)
+        if not private_mode and priv_keys:
+            visible_items = [item for item in lib.items if item[0] not in priv_keys]
+        else:
+            visible_items = lib.items
+        batch = visible_items[start:]
         parsed_slice = {
             item[0]: lib.parsed[item[0]]
             for item in batch
             if item[2] and item[0] in lib.parsed
         }
+        extra_priv = priv_keys if (private_mode and not include_private) else None
         return web.json_response(
             {
                 "items": batch,
                 "shelves": shelves.names(owner, include_private=include_private),
-                "meta": shelves.lookup(owner, batch, include_private=include_private),
+                "meta": shelves.lookup(
+                    owner,
+                    batch,
+                    include_private=include_private,
+                    extra_private_keys=extra_priv,
+                ),
                 "parsed": parsed_slice,
                 "progress": (
-                    shelves.get_progress(owner, include_private=include_private)
+                    shelves.get_progress(
+                        owner,
+                        include_private=include_private,
+                        extra_private_keys=extra_priv,
+                    )
                     if start == 0
                     else {}
                 ),
+                "private_items": sorted(priv_keys) if private_mode else [],
                 "busy": lib.busy,
                 "errors": lib.errors,
                 "folder": lib.display_name,
@@ -386,7 +402,12 @@ def create_app(config: Config | None = None) -> web.Application:
     async def handle_image(request: web.Request) -> web.Response:
         lib: Library = request["lib"]
         try:
-            book = lib.books[request.match_info["key"]]
+            key = request.match_info["key"]
+            if not request["a"].get("private_mode") and shelves.is_item_private(
+                request["u"]["name"], key
+            ):
+                return fail("图片不存在。", 404)
+            book = lib.books[key]
             index = int(request.match_info["n"])
             async with image_limits:
                 try:
@@ -407,6 +428,10 @@ def create_app(config: Config | None = None) -> web.Application:
         lib: Library = request["lib"]
         kind = request.match_info["kind"]
         key = request.match_info["key"]
+        if not request["a"].get("private_mode") and shelves.is_item_private(
+            request["u"]["name"], key
+        ):
+            return fail("文件不存在。", 404)
         try:
             if kind == "doc":
                 target = lib.docs.get(key)
@@ -618,6 +643,7 @@ def create_app(config: Config | None = None) -> web.Application:
             web.post("/libraries", library_sources.handle_create),
             web.post("/libraries/delete", library_sources.handle_delete),
             web.post("/private-password", accounts.handle_private_password),
+            web.post("/private-items", shelves.handle_private_items),
             web.get("/local/browse", handle_local_browse),
             web.post("/local/mkdir", handle_local_mkdir),
             web.get("/download/{kind}/{key}", handle_download),

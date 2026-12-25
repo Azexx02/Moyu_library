@@ -628,6 +628,7 @@ class AccountService:
                             ("catalog", "owner"),
                             ("progress", "owner"),
                             ("bookmarks", "owner"),
+                            ("private_items", "owner"),
                             ("libraries", "owner"),
                             ("users", "name"),
                         ):

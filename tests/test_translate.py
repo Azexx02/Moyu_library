@@ -46,6 +46,67 @@ class TestTranslation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(regions[0]["y"], 20.0)
         self.assertEqual(regions[1]["orig"], "Hello World")
 
+    def test_distant_same_block_does_not_fuse_and_filters_noise(self) -> None:
+        tsv = "\n".join(
+            [
+                "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext",
+                # Same block_num=1, par_num=1, but far apart on page
+                "5\t1\t1\t1\t1\t1\t50\t80\t40\t35\t90.0\tこんにちは",
+                "5\t1\t1\t1\t2\t1\t700\t750\t40\t35\t90.0\tさようなら",
+                # Giant border false positive (>45% width)
+                "5\t1\t2\t1\t1\t1\t10\t10\t700\t600\t95.0\tBORDER",
+                # Pure symbol noise
+                "5\t1\t3\t1\t1\t1\t300\t300\t20\t20\t99.0\t!!!",
+            ]
+        )
+        regions = parse_tesseract_tsv(tsv, img_w=1000, img_h=1000)
+        self.assertEqual(len(regions), 2)
+        self.assertEqual([r["orig"] for r in regions], ["こんにちは", "さようなら"])
+        for r in regions:
+            self.assertLessEqual(r["w"], 44.0)
+            self.assertLessEqual(r["h"], 46.0)
+
+    def test_vertical_cjk_reading_order_rtl(self) -> None:
+        tsv = "\n".join(
+            [
+                "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext",
+                # Right column (read first): 上 -> 下
+                "5\t1\t1\t1\t1\t1\t200\t100\t28\t30\t92.0\tあ",
+                "5\t1\t1\t1\t2\t1\t200\t136\t28\t30\t92.0\tい",
+                # Left column (read second): 上 -> 下
+                "5\t1\t1\t1\t3\t1\t160\t100\t28\t30\t92.0\tう",
+                "5\t1\t1\t1\t4\t1\t160\t136\t28\t30\t92.0\tえ",
+            ]
+        )
+        regions = parse_tesseract_tsv(tsv, img_w=1000, img_h=1000)
+        self.assertEqual(len(regions), 1)
+        self.assertEqual(regions[0]["orig"], "あいうえ")
+
+    def test_run_local_ocr_uses_psm_11(self) -> None:
+        from moyu.translate import run_local_ocr
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            return mock.Mock(
+                returncode=0,
+                stdout="level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n",
+                stderr="",
+            )
+
+        with (
+            mock.patch("moyu.translate.shutil.which", return_value="/usr/bin/tesseract"),
+            mock.patch("moyu.translate.subprocess.run", side_effect=fake_run),
+        ):
+            run_local_ocr(_sample_png(), "jpn+jpn_vert+eng")
+
+        self.assertEqual(len(calls), 2)
+        for cmd in calls:
+            self.assertIn("--psm", cmd)
+            psm_idx = cmd.index("--psm")
+            self.assertEqual(cmd[psm_idx + 1], "11")
+
     def test_map_target_lang(self) -> None:
         self.assertEqual(map_target_lang("简体中文", "deepl"), "ZH-HANS")
         self.assertEqual(map_target_lang("繁体中文", "deeplx"), "ZH-HANT")

@@ -35,6 +35,7 @@ VALID_MT_PROVIDERS = ("deeplx", "deepl", "libretranslate", "baidu", "google", "o
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+_HAS_CONTENT_RE = re.compile(r"[A-Za-z0-9\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 _OCR_LANG_RE = re.compile(r"^[A-Za-z0-9_+-]{2,64}$")
 
 
@@ -135,26 +136,106 @@ def _join_tokens(tokens: list[str]) -> str:
     return out.strip()
 
 
+def _bbox_iou(a: dict[str, Any], b: dict[str, Any]) -> float:
+    ax1, ay1 = float(a["x"]), float(a["y"])
+    ax2, ay2 = ax1 + float(a["w"]), ay1 + float(a["h"])
+    bx1, by1 = float(b["x"]), float(b["y"])
+    bx2, by2 = bx1 + float(b["w"]), by1 + float(b["h"])
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    union = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1) + max(0.0, bx2 - bx1) * max(0.0, by2 - by1) - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+def _order_cluster_tokens(tokens: list[dict[str, Any]], cw: int, ch: int) -> list[str]:
+    has_cjk = any(_CJK_RE.search(t["text"]) for t in tokens)
+    is_vertical = False
+    if has_cjk and len(tokens) > 1:
+        if ch > cw * 1.15:
+            is_vertical = True
+        elif ch >= cw * 0.85:
+            avg_w = sum(t["x2"] - t["x1"] for t in tokens) / len(tokens)
+            avg_h = sum(t["y2"] - t["y1"] for t in tokens) / len(tokens)
+            v_gaps: list[float] = []
+            h_gaps: list[float] = []
+            for a_idx, a in enumerate(tokens):
+                acx = (a["x1"] + a["x2"]) / 2.0
+                acy = (a["y1"] + a["y2"]) / 2.0
+                for b in tokens[a_idx + 1 :]:
+                    bcx = (b["x1"] + b["x2"]) / 2.0
+                    bcy = (b["y1"] + b["y2"]) / 2.0
+                    if abs(acx - bcx) <= avg_w * 0.45 and abs(acy - bcy) > abs(acx - bcx):
+                        v_gaps.append(max(0.0, max(a["y1"], b["y1"]) - min(a["y2"], b["y2"])))
+                    elif abs(acy - bcy) <= avg_h * 0.45 and abs(acx - bcx) > abs(acy - bcy):
+                        h_gaps.append(max(0.0, max(a["x1"], b["x1"]) - min(a["x2"], b["x2"])))
+            if v_gaps and not h_gaps:
+                is_vertical = True
+            elif v_gaps and h_gaps:
+                is_vertical = (sum(v_gaps) / len(v_gaps)) <= (sum(h_gaps) / len(h_gaps))
+    if is_vertical:
+        avg_w = sum(t["x2"] - t["x1"] for t in tokens) / len(tokens)
+        col_tol = max(12.0, avg_w * 0.7)
+        cols: list[list[dict[str, Any]]] = []
+        for tok in sorted(tokens, key=lambda t: -(t["x1"] + t["x2"]) / 2.0):
+            cx = (tok["x1"] + tok["x2"]) / 2.0
+            placed = False
+            for col in cols:
+                col_cx = sum((t["x1"] + t["x2"]) / 2.0 for t in col) / len(col)
+                if abs(cx - col_cx) <= col_tol:
+                    col.append(tok)
+                    placed = True
+                    break
+            if not placed:
+                cols.append([tok])
+        ordered: list[str] = []
+        for col in sorted(cols, key=lambda c: -sum((t["x1"] + t["x2"]) / 2.0 for t in c) / len(c)):
+            ordered.extend(t["text"] for t in sorted(col, key=lambda t: (t["y1"], t["x1"])))
+        return ordered
+
+    avg_h = sum(t["y2"] - t["y1"] for t in tokens) / len(tokens)
+    line_tol = max(10.0, avg_h * 0.6)
+    lines: list[list[dict[str, Any]]] = []
+    for tok in sorted(tokens, key=lambda t: (t["y1"] + t["y2"]) / 2.0):
+        cy = (tok["y1"] + tok["y2"]) / 2.0
+        placed = False
+        for line in lines:
+            line_cy = sum((t["y1"] + t["y2"]) / 2.0 for t in line) / len(line)
+            if abs(cy - line_cy) <= line_tol:
+                line.append(tok)
+                placed = True
+                break
+        if not placed:
+            lines.append([tok])
+    ordered = []
+    for line in sorted(lines, key=lambda ln: sum((t["y1"] + t["y2"]) / 2.0 for t in ln) / len(ln)):
+        ordered.extend(t["text"] for t in sorted(line, key=lambda t: t["x1"]))
+    return ordered
+
+
 def parse_tesseract_tsv(
-    tsv_text: str, img_w: int, img_h: int, min_conf: float = 25.0
+    tsv_text: str, img_w: int, img_h: int, min_conf: float = 45.0
 ) -> list[dict[str, Any]]:
-    """Group Tesseract TSV words into paragraph-level percentage bounding boxes."""
+    """Cluster Tesseract TSV tokens spatially into compact comic speech-bubble boxes."""
     if img_w <= 0 or img_h <= 0:
         return []
     lines = tsv_text.splitlines()
     if len(lines) < 2:
         return []
 
-    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    img_area = float(img_w * img_h)
+    max_side = float(max(img_w, img_h))
+    clusters: list[dict[str, Any]] = []
     for row in lines[1:]:
         cols = row.split("\t")
         if len(cols) < 12:
             continue
-        level, _page, block_num, par_num = cols[0], cols[1], cols[2], cols[3]
-        if level != "5":
+        if cols[0] != "5":
             continue
         text = cols[11].strip()
-        if not text:
+        if not text or not _HAS_CONTENT_RE.search(text):
             continue
         try:
             conf = float(cols[10])
@@ -164,35 +245,83 @@ def parse_tesseract_tsv(
             height = int(cols[9])
         except ValueError:
             continue
-        if conf < min_conf or width <= 0 or height <= 0:
+        if conf < min_conf or width < 4 or height < 4:
+            continue
+        if (
+            width > img_w * 0.45
+            or height > img_h * 0.45
+            or float(width * height) > img_area * 0.12
+        ):
+            continue
+        if len(text) == 1 and text.isascii() and conf < 70.0:
             continue
 
-        key = (block_num, par_num)
-        grp = groups.get(key)
-        if grp is None:
-            groups[key] = {
+        tok = {
+            "x1": left,
+            "y1": top,
+            "x2": left + width,
+            "y2": top + height,
+            "text": text,
+            "conf": conf,
+        }
+        clusters.append(
+            {
                 "x1": left,
                 "y1": top,
                 "x2": left + width,
                 "y2": top + height,
-                "tokens": [text],
+                "max_dim": float(max(width, height)),
+                "tokens": [tok],
             }
-        else:
-            grp["x1"] = min(grp["x1"], left)
-            grp["y1"] = min(grp["y1"], top)
-            grp["x2"] = max(grp["x2"], left + width)
-            grp["y2"] = max(grp["y2"], top + height)
-            grp["tokens"].append(text)
+        )
+
+    # Spatial proximity clustering (ignores unreliable block_num/par_num fusion)
+    changed = True
+    while changed:
+        changed = False
+        i = 0
+        while i < len(clusters):
+            c1 = clusters[i]
+            j = i + 1
+            while j < len(clusters):
+                c2 = clusters[j]
+                dx = max(0, max(c1["x1"], c2["x1"]) - min(c1["x2"], c2["x2"]))
+                dy = max(0, max(c1["y1"], c2["y1"]) - min(c1["y2"], c2["y2"]))
+                u = max(14.0, min(max(c1["max_dim"], c2["max_dim"]), max_side * 0.04))
+                if dx <= max(u * 1.4, img_w * 0.025) and dy <= max(u * 1.3, img_h * 0.025):
+                    nx1 = min(c1["x1"], c2["x1"])
+                    ny1 = min(c1["y1"], c2["y1"])
+                    nx2 = max(c1["x2"], c2["x2"])
+                    ny2 = max(c1["y2"], c2["y2"])
+                    nw = nx2 - nx1
+                    nh = ny2 - ny1
+                    if (
+                        nw <= img_w * 0.42
+                        and nh <= img_h * 0.45
+                        and float(nw * nh) <= img_area * 0.14
+                    ):
+                        c1["x1"], c1["y1"], c1["x2"], c1["y2"] = nx1, ny1, nx2, ny2
+                        c1["max_dim"] = max(c1["max_dim"], c2["max_dim"])
+                        c1["tokens"].extend(c2["tokens"])
+                        clusters.pop(j)
+                        changed = True
+                        continue
+                j += 1
+            i += 1
 
     blocks: list[dict[str, Any]] = []
-    for grp in groups.values():
-        orig = _join_tokens(grp["tokens"])
+    for grp in clusters:
+        cw = grp["x2"] - grp["x1"]
+        ch = grp["y2"] - grp["y1"]
+        orig = _join_tokens(_order_cluster_tokens(grp["tokens"], cw, ch))
         if not orig:
+            continue
+        if len(orig) == 1 and not _CJK_RE.search(orig):
             continue
         x = _clamp(grp["x1"] / img_w * 100.0, 0.0, 98.0)
         y = _clamp(grp["y1"] / img_h * 100.0, 0.0, 98.0)
-        w = _clamp((grp["x2"] - grp["x1"]) / img_w * 100.0, 3.0, 100.0 - x)
-        h = _clamp((grp["y2"] - grp["y1"]) / img_h * 100.0, 2.5, 100.0 - y)
+        w = _clamp(cw / img_w * 100.0, 3.0, min(44.0, 100.0 - x))
+        h = _clamp(ch / img_h * 100.0, 2.5, min(46.0, 100.0 - y))
         blocks.append(
             {
                 "x": round(x, 2),
@@ -203,11 +332,29 @@ def parse_tesseract_tsv(
                 "trans": "",
             }
         )
+    # Manga reading order: top-to-bottom bands, right-to-left within band
+    blocks.sort(key=lambda b: (round(b["y"] / 12.0), -b["x"]))
     return blocks
 
 
+def _invoke_tesseract(exe: str, img_path: Path, lang: str) -> str:
+    proc = subprocess.run(
+        [exe, str(img_path), "stdout", "-l", lang, "--psm", "11", "tsv"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        err_line = (proc.stderr or "").strip().splitlines()
+        detail = err_line[0][:120] if err_line else "OCR failed"
+        raise RuntimeError(f"Tesseract OCR 失败：{detail}")
+    return proc.stdout
+
+
 def run_local_ocr(image_bytes: bytes, ocr_lang: str) -> list[dict[str, Any]]:
-    """Run local Tesseract OCR returning grouped text regions with bbox percentages."""
+    """Run local Tesseract OCR with manga preprocessing, sparse PSM, and vertical pass."""
     exe = shutil.which("tesseract")
     if not exe:
         raise ValueError(
@@ -217,25 +364,34 @@ def run_local_ocr(image_bytes: bytes, ocr_lang: str) -> list[dict[str, Any]]:
     if not _OCR_LANG_RE.match(lang):
         raise ValueError("OCR 语言包参数无效。")
 
-    with Image.open(io.BytesIO(image_bytes)) as im:
-        im = ImageOps.exif_transpose(im).convert("RGB")
+    with Image.open(io.BytesIO(image_bytes)) as raw_im:
+        im = ImageOps.exif_transpose(raw_im).convert("L")
+        im = ImageOps.autocontrast(im, cutoff=1)
+        longest = max(im.width, im.height)
+        if 0 < longest < 1800:
+            scale = min(2.0, 1800.0 / longest)
+            im = im.resize(
+                (max(1, int(im.width * scale)), max(1, int(im.height * scale))),
+                Image.Resampling.LANCZOS,
+            )
         img_w, img_h = im.size
         with tempfile.TemporaryDirectory() as tmp:
             img_path = Path(tmp) / "page.png"
             im.save(img_path, "PNG")
-            proc = subprocess.run(
-                [exe, str(img_path), "stdout", "-l", lang, "--psm", "6", "tsv"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-            )
-            if proc.returncode != 0:
-                err_line = (proc.stderr or "").strip().splitlines()
-                detail = err_line[0][:120] if err_line else "OCR failed"
-                raise RuntimeError(f"Tesseract OCR 失败：{detail}")
-            return parse_tesseract_tsv(proc.stdout, img_w, img_h)
+            primary_tsv = _invoke_tesseract(exe, img_path, lang)
+            blocks = parse_tesseract_tsv(primary_tsv, img_w, img_h)
+
+            if "jpn_vert" in lang and lang != "jpn_vert":
+                try:
+                    vert_tsv = _invoke_tesseract(exe, img_path, "jpn_vert")
+                    vert_blocks = parse_tesseract_tsv(vert_tsv, img_w, img_h)
+                    for vb in vert_blocks:
+                        if all(_bbox_iou(vb, existing) < 0.25 for existing in blocks):
+                            blocks.append(vb)
+                    blocks.sort(key=lambda b: (round(b["y"] / 12.0), -b["x"]))
+                except Exception:
+                    pass
+            return blocks
 
 
 def parse_translation_blocks(raw_text: str) -> list[dict[str, Any]]:

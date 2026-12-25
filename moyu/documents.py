@@ -447,9 +447,20 @@ class DocumentService:
         self.lock = asyncio.Lock()
         self.render_lock = threading.Lock()
 
+    def _is_blocked_private(self, request: web.Request, key: str) -> bool:
+        if request["a"].get("private_mode"):
+            return False
+        row = self.accounts.db.execute(
+            "SELECT 1 FROM private_items WHERE owner = ? AND item = ?",
+            (request["u"]["name"], key),
+        ).fetchone()
+        return row is not None
+
     async def handle_epub_asset(self, request: web.Request) -> web.Response:
         lib: Library = request["lib"]
         key = request.match_info["key"]
+        if self._is_blocked_private(request, key):
+            return fail("文档不存在。", 404)
         asset_path = request.query.get("path", "")
         preview_key, preview_raw = getattr(lib, "preview", ("", None))
         if preview_key != key or not preview_raw:
@@ -465,6 +476,8 @@ class DocumentService:
     async def handle_pdf_search(self, request: web.Request) -> web.Response:
         lib: Library = request["lib"]
         key = request.match_info["key"]
+        if self._is_blocked_private(request, key):
+            return fail("文档不存在。", 404)
         query = request.query.get("q", "").strip()
         if not query or len(query) > 80:
             return fail("请输入 1 至 80 字的搜索关键词。", 400)
@@ -477,6 +490,8 @@ class DocumentService:
     async def handle_backups(self, request: web.Request) -> web.Response:
         lib: Library = request["lib"]
         key = request.match_info["key"]
+        if self._is_blocked_private(request, key):
+            return fail("文档不存在。", 404)
         if key not in lib.docs:
             return fail("文档已变化，请刷新。", 404)
         path = lib.docs[key]
@@ -538,6 +553,8 @@ class DocumentService:
     async def handle_document(self, request: web.Request) -> web.Response:
         lib: Library = request["lib"]
         key = request.match_info["key"]
+        if self._is_blocked_private(request, key):
+            return fail("文档不存在。", 404)
         if key not in lib.docs:
             return fail("文档已变化，请刷新。", 404)
         path = lib.docs[key]

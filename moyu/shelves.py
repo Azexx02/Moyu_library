@@ -79,19 +79,40 @@ class ShelfService:
         return [row[0] for row in rows]
 
     def lookup(
-        self, owner: str, items: list[list[Any]], include_private: bool = False
+        self,
+        owner: str,
+        items: list[list[Any]],
+        include_private: bool = False,
+        extra_private_keys: set[str] | None = None,
     ) -> dict[str, dict[str, Any]]:
         result: dict[str, dict[str, Any]] = {}
         keys = [item[0] for item in items if item[2]]
-        priv_clause = "" if include_private else " AND COALESCE(is_private, 0) = 0"
+        extra = set(extra_private_keys) if (not include_private and extra_private_keys) else set()
         for idx in range(0, len(keys), 400):
             batch = keys[idx : idx + 400]
             placeholders = ",".join("?" for _ in batch)
-            sql = (
-                f"SELECT * FROM catalog WHERE owner = ?{priv_clause} "
-                f"AND book IN ({placeholders})"
-            )
-            for row in self.db.execute(sql, [owner, *batch]):
+            if include_private:
+                sql = (
+                    f"SELECT * FROM catalog WHERE owner = ? "
+                    f"AND book IN ({placeholders})"
+                )
+                params: list[Any] = [owner, *batch]
+            elif extra:
+                extra_ph = ",".join("?" for _ in extra)
+                sql = (
+                    f"SELECT * FROM catalog WHERE owner = ? "
+                    f"AND (COALESCE(is_private, 0) = 0 OR book IN ({extra_ph})) "
+                    f"AND book IN ({placeholders})"
+                )
+                params = [owner, *extra, *batch]
+            else:
+                sql = (
+                    f"SELECT * FROM catalog WHERE owner = ? "
+                    f"AND COALESCE(is_private, 0) = 0 "
+                    f"AND book IN ({placeholders})"
+                )
+                params = [owner, *batch]
+            for row in self.db.execute(sql, params):
                 result[row["book"]] = _row_to_meta(row)
         return result
 
@@ -149,11 +170,22 @@ class ShelfService:
         )
 
     def get_progress(
-        self, owner: str, include_private: bool = False
+        self,
+        owner: str,
+        include_private: bool = False,
+        extra_private_keys: set[str] | None = None,
     ) -> dict[str, dict[str, int]]:
+        extra = set(extra_private_keys) if (not include_private and extra_private_keys) else set()
         if include_private:
             rows = self.db.execute(
                 "SELECT item, page, stamp FROM progress WHERE owner = ?", (owner,)
+            )
+        elif extra:
+            extra_ph = ",".join("?" for _ in extra)
+            rows = self.db.execute(
+                "SELECT item, page, stamp FROM progress "
+                f"WHERE owner = ? AND (COALESCE(is_private, 0) = 0 OR item IN ({extra_ph}))",
+                [owner, *extra],
             )
         else:
             rows = self.db.execute(
@@ -165,6 +197,95 @@ class ShelfService:
             row["item"]: {"page": int(row["page"]), "time": int(row["stamp"] * 1000)}
             for row in rows
         }
+
+    def private_item_keys(self, owner: str) -> set[str]:
+        rows = self.db.execute(
+            "SELECT item FROM private_items WHERE owner = ?", (owner,)
+        )
+        return {row[0] for row in rows}
+
+    def is_item_private(self, owner: str, key: str) -> bool:
+        row = self.db.execute(
+            "SELECT 1 FROM private_items WHERE owner = ? AND item = ?", (owner, key)
+        ).fetchone()
+        return row is not None
+
+    def set_items_private(
+        self,
+        owner: str,
+        keys: list[str],
+        is_private: bool,
+        in_private_lib: bool = False,
+    ) -> list[str]:
+        now = time.time()
+        with self.db.conn:
+            for key in keys:
+                if is_private:
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO private_items(owner, item, stamp) VALUES(?, ?, ?)",
+                        (owner, key, now),
+                    )
+                    self.db.execute(
+                        "UPDATE catalog SET is_private = 1 WHERE owner = ? AND book = ?",
+                        (owner, key),
+                    )
+                    self.db.execute(
+                        "UPDATE progress SET is_private = 1 WHERE owner = ? AND item = ?",
+                        (owner, key),
+                    )
+                    self.db.execute(
+                        "UPDATE bookmarks SET is_private = 1 WHERE owner = ? AND book = ?",
+                        (owner, key),
+                    )
+                else:
+                    self.db.execute(
+                        "DELETE FROM private_items WHERE owner = ? AND item = ?",
+                        (owner, key),
+                    )
+                    if not in_private_lib:
+                        self.db.execute(
+                            "UPDATE catalog SET is_private = 0 WHERE owner = ? AND book = ?",
+                            (owner, key),
+                        )
+                        self.db.execute(
+                            "UPDATE progress SET is_private = 0 WHERE owner = ? AND item = ?",
+                            (owner, key),
+                        )
+                        self.db.execute(
+                            "UPDATE bookmarks SET is_private = 0 WHERE owner = ? AND book = ?",
+                            (owner, key),
+                        )
+        return sorted(self.private_item_keys(owner))
+
+    async def handle_private_items(self, request: web.Request) -> web.Response:
+        if not request["a"].get("private_mode"):
+            return fail("仅在独立空间下可调整私密归属。", 403)
+        owner = request["u"]["name"]
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError()
+            raw_keys = payload.get("keys")
+            if raw_keys is None and "key" in payload:
+                raw_keys = [payload["key"]]
+            if (
+                not isinstance(raw_keys, list)
+                or not 1 <= len(raw_keys) <= MAX_BATCH_KEYS
+                or any(not isinstance(k, str) or not 1 <= len(k.strip()) <= 64 for k in raw_keys)
+            ):
+                raise ValueError("keys")
+            keys = list(dict.fromkeys(k.strip() for k in raw_keys))
+            make_private = bool(payload.get("private", True))
+        except Exception:
+            return fail("无效的独立空间参数。", 400)
+
+        updated = self.set_items_private(
+            owner,
+            keys,
+            make_private,
+            in_private_lib=_is_private_lib(request),
+        )
+        return web.json_response({"private_items": updated})
 
     def list_bookmarks(self, owner: str, book_key: str) -> list[dict[str, Any]]:
         rows = self.db.execute(
@@ -180,6 +301,8 @@ class ShelfService:
         owner = request["u"]["name"]
         lib: Library = request["lib"]
         key = request.match_info["key"]
+        if not request["a"].get("private_mode") and self.is_item_private(owner, key):
+            return fail("书目不存在。", 404)
         book = lib.books.get(key)
         if book is None:
             return fail("书目已变化，请刷新。", 404)
@@ -203,7 +326,7 @@ class ShelfService:
 
         with self.db.conn:
             if action == "add":
-                priv_flag = int(_is_private_lib(request))
+                priv_flag = int(_is_private_lib(request) or self.is_item_private(owner, key))
                 self.db.execute(
                     "INSERT OR REPLACE INTO bookmarks(owner, book, page, note, stamp, is_private) "
                     "VALUES(?, ?, ?, ?, ?, ?)",
@@ -244,7 +367,7 @@ class ShelfService:
         except Exception:
             return fail("无效的阅读进度参数。", 400)
 
-        priv_flag = int(_is_private_lib(request))
+        priv_flag = int(_is_private_lib(request) or self.is_item_private(owner, key))
         with self.db.conn:
             existing = self.db.execute(
                 "SELECT stamp, COALESCE(is_private, 0) AS is_private FROM progress "
@@ -356,7 +479,7 @@ class ShelfService:
                             "lang": field("lang", 32),
                             "favorite": fav,
                         },
-                        is_private=priv_flag,
+                        is_private=int(is_priv or self.is_item_private(owner, key)),
                     )
                     touched_keys = [key]
                 elif action == "favorite":
@@ -370,7 +493,12 @@ class ShelfService:
                         else not existing["favorite"]
                     )
                     existing["favorite"] = new_fav
-                    self._upsert_meta(owner, key, existing, is_private=priv_flag)
+                    self._upsert_meta(
+                        owner,
+                        key,
+                        existing,
+                        is_private=int(is_priv or self.is_item_private(owner, key)),
+                    )
                     touched_keys = [key]
                 elif action == "batch":
                     raw_keys = payload.get("keys")
@@ -428,7 +556,11 @@ class ShelfService:
                     return fail("未知操作。")
 
             meta = (
-                self.lookup(owner, [[k, "", 1] for k in touched_keys], include_private=is_priv)
+                self.lookup(
+                    owner,
+                    [[k, "", 1] for k in touched_keys],
+                    include_private=bool(request["a"].get("private_mode")),
+                )
                 if touched_keys
                 else {}
             )
@@ -441,6 +573,10 @@ class ShelfService:
     async def handle_thumb(self, request: web.Request) -> web.Response:
         lib: Library = request["lib"]
         key = request.match_info["key"]
+        if not request["a"].get("private_mode") and self.is_item_private(
+            request["u"]["name"], key
+        ):
+            raise web.HTTPNotFound()
         page = int(request.match_info["page"])
         book = lib.books.get(key)
         if book is None or not 1 <= page <= len(book.files):
@@ -546,6 +682,7 @@ class ShelfService:
                 (owner,),
             )
             payload["private_shelves"] = [r[0] for r in priv_shelf_rows]
+            payload["private_items"] = sorted(self.private_item_keys(owner))
         body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
         return web.Response(
             body=body,
@@ -582,6 +719,12 @@ class ShelfService:
                             (owner, name.strip()),
                         )
                         imported["shelves"] += cur.rowcount
+                for item_key in payload.get("private_items", []):
+                    if isinstance(item_key, str) and 1 <= len(item_key.strip()) <= 64:
+                        self.db.execute(
+                            "INSERT OR IGNORE INTO private_items(owner, item, stamp) VALUES(?, ?, ?)",
+                            (owner, item_key.strip(), time.time()),
+                        )
 
             for entry in payload.get("catalog", []):
                 if not isinstance(entry, dict):

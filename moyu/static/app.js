@@ -25,6 +25,11 @@ let currentProtocol = "smb";
 let translateEnabled = false;
 let pageTranslations = new Map();
 let showTranslation = true;
+let autoTranslate = false;
+let transStatusTimer = null;
+const translatingKeys = new Set();
+let privateItems = new Set();
+let activeSettingsTab = "";
 let progressTimers = new Map();
 let batchMode = false;
 let selectedKeys = new Set();
@@ -253,11 +258,18 @@ function offline() {
   batchMode = false;
   selectedKeys.clear();
   pageTranslations.clear();
+  privateItems.clear();
+  autoTranslate = false;
+  translatingKeys.clear();
+  setTransStatus("");
+  $("transPanel").hidden = true;
   if (me) {
     me.lib_private = false;
     me.library_id = null;
     progress = JSON.parse(store["progress:" + me.name] || "{}");
   }
+  $("spaceBanner").hidden = !me?.private_mode;
+  $("whoSpaceBadge").hidden = !me?.private_mode;
   renderQuickLibraries();
   $("grid").replaceChildren();
   $("pages").replaceChildren();
@@ -324,13 +336,25 @@ function mergeServerProgress(serverProgress) {
       progress[k] = v;
     }
   }
-  if (me && !me.lib_private) store["progress:" + me.name] = JSON.stringify(progress);
+  if (me && !me.lib_private) {
+    const safeCopy = {};
+    for (const [k, v] of Object.entries(progress)) {
+      if (!privateItems.has(k)) safeCopy[k] = v;
+    }
+    store["progress:" + me.name] = JSON.stringify(safeCopy);
+  }
 }
 
 function saveProgress(itemKey, pageNum) {
   const stamp = Date.now();
   progress[itemKey] = { page: pageNum, time: stamp };
-  if (me && !me.lib_private) store["progress:" + me.name] = JSON.stringify(progress);
+  if (me && !me.lib_private && !privateItems.has(itemKey)) {
+    const safeCopy = {};
+    for (const [k, v] of Object.entries(progress)) {
+      if (!privateItems.has(k)) safeCopy[k] = v;
+    }
+    store["progress:" + me.name] = JSON.stringify(safeCopy);
+  }
   const existing = progressTimers.get(itemKey);
   if (existing) clearTimeout(existing);
   const id = setTimeout(() => {
@@ -340,18 +364,37 @@ function saveProgress(itemKey, pageNum) {
   progressTimers.set(itemKey, id);
 }
 
+function updateHeaderState() {
+  if (!me) {
+    $("state").className = "";
+    $("state").textContent = "未登录";
+    return;
+  }
+  if (!me.connected) {
+    $("state").className = "";
+    $("state").textContent = me.private_mode ? "独立空间 · 未连接" : "未连接";
+    return;
+  }
+  const activeLib = (me.libraries || []).find(
+    (x) => me.library_id != null && String(x.id) === String(me.library_id)
+  );
+  const libLabel = activeLib?.name || folder || "已连接";
+  $("state").className = "on";
+  $("state").textContent = me.private_mode && me.lib_private ? `独立空间 · ${libLabel}` : libLabel;
+}
+
 async function poll(id) {
   clearTimeout(timer);
   const j = await request("/books?start=" + items.length);
   if (id !== epoch) return;
   if (me) {
+    me.connected = true;
     me.lib_private = !!j.lib_private;
     me.library_id = j.library_id ?? me.library_id;
   }
+  privateItems = new Set(me?.private_mode ? j.private_items || [] : []);
   $("welcome").hidden = true;
   $("library").hidden = $("disconnect").hidden = false;
-  $("state").className = "on";
-  $("state").textContent = j.lib_private ? "私密书库" : "已连接";
   if (!items.length) {
     catalog = {};
     parsedMeta = {};
@@ -368,6 +411,7 @@ async function poll(id) {
   scanning = j.busy;
   skipped = j.errors;
   $("refresh").disabled = j.busy;
+  updateHeaderState();
   renderLibrarySwitcher();
   if (!book) draw();
   if (j.busy) {
@@ -406,11 +450,36 @@ function info(b) {
   };
 }
 
-function badgeList(box, m) {
+function badgeList(box, m, itemKey = "") {
   box.replaceChildren();
+  if (me?.private_mode && itemKey && privateItems.has(itemKey)) {
+    box.append(make("span", "privItemBadge", "独立空间"));
+  }
   if (m.shelf) box.append(make("span", "shelfBadge", m.shelf));
   if (m.lang) box.append(make("span", "langBadge", m.lang));
   for (const tag of m.tags) box.append(make("span", "tag", "# " + tag));
+}
+
+async function toggleItemsPrivate(keys, makePrivate) {
+  if (!me?.private_mode) return false;
+  const list = [...new Set(keys)].filter(Boolean);
+  if (!list.length) return false;
+  try {
+    const res = await request("/private-items", { keys: list, private: !!makePrivate });
+    privateItems = new Set(res.private_items || []);
+    if (makePrivate && !me.lib_private) {
+      const safeCopy = JSON.parse(store["progress:" + me.name] || "{}");
+      for (const k of list) delete safeCopy[k];
+      store["progress:" + me.name] = JSON.stringify(safeCopy);
+    }
+    if (detail) paintDetail();
+    if (entry) updateDocPrivateButton();
+    draw();
+    return true;
+  } catch (err) {
+    alert(err.message);
+    return false;
+  }
 }
 
 function resetLibrary() {
@@ -468,6 +537,8 @@ function updateBatchBar() {
   $("batchToggle").textContent = batchMode ? "完成整理" : "批量整理";
   $("batchBar").hidden = !batchMode || !!filter;
   $("batchCount").textContent = `已选 ${selectedKeys.size} 本`;
+  $("batchPrivate").hidden = !me?.private_mode;
+  $("batchUnprivate").hidden = !me?.private_mode;
 }
 
 let lastVisibleComicKeys = [];
@@ -514,6 +585,8 @@ $("batchAutoMeta").onclick = () => {
     runBatch("auto_meta", { overwrite: false });
   }
 };
+$("batchPrivate").onclick = () => toggleItemsPrivate([...selectedKeys], true);
+$("batchUnprivate").onclick = () => toggleItemsPrivate([...selectedKeys], false);
 
 function draw() {
   $("shelfArea").hidden = !!filter;
@@ -686,11 +759,15 @@ function draw() {
       const card = make("button");
       card.dataset.key = key;
       card.title = b[4];
+      const subText = filter === 1 ? "仅查看" : filter === 4 ? "电子书" : pos ? "最近查看" : "文档";
       card.append(
         make("div", "cover " + b[3], b[3].toUpperCase()),
         make("b", "", name),
-        make("small", "", filter === 1 ? "仅查看" : filter === 4 ? "电子书" : pos ? "最近查看" : "文档")
+        make("small", "", subText)
       );
+      if (me?.private_mode && privateItems.has(key)) {
+        card.append(make("span", "docPrivBadge", "独立空间"));
+      }
       card.onclick = () => openDoc(b);
       frag.append(card);
       continue;
@@ -726,7 +803,7 @@ function draw() {
     const desc = make("button", "description");
     desc.onclick = () => (batchMode ? card.querySelector(".batchCheck")?.click() : showDetail(b));
     const badges = make("span", "badges");
-    badgeList(badges, m);
+    badgeList(badges, m, key);
     const by = make("span", "authorLine", (m.author || "作者未标注") + "　·　" + total + " 页");
     const foot = make("span", "rowEnd");
     const actions = make("span", "rowActions");
@@ -811,10 +888,16 @@ function paintDetail() {
   $("resumeBook").textContent = progress[detail[0]] ? "继续阅读" : "开始阅读";
   $("favDetailBtn").textContent = m.favorite ? "★ 已收藏" : "☆ 收藏";
   $("favDetailBtn").classList.toggle("isFav", m.favorite);
-  badgeList($("detailTags"), m);
+  const isPriv = privateItems.has(detail[0]);
+  $("privDetailBtn").hidden = !me?.private_mode;
+  $("privDetailBtn").textContent = isPriv ? "移出独立空间" : "归入独立空间";
+  $("privDetailBtn").classList.toggle("isFav", isPriv);
+  badgeList($("detailTags"), m, detail[0]);
 }
 
 $("favDetailBtn").onclick = () => detail && toggleFavorite(detail[0]);
+$("privDetailBtn").onclick = () =>
+  detail && toggleItemsPrivate([detail[0]], !privateItems.has(detail[0]));
 
 function showDetail(b) {
   detail = b;
@@ -918,6 +1001,8 @@ $("organize").onclick = () => {
   sel.add(new Option("＋ 新建书架", ""));
   $("inlineShelf").hidden = true;
   $("inlineShelf").value = "";
+  $("metaPrivateWrap").hidden = !me?.private_mode;
+  $("metaPrivate").checked = privateItems.has(detail[0]);
   $("metaError").textContent = "";
   $("editMeta").showModal();
 };
@@ -962,6 +1047,12 @@ $("metadata").onsubmit = async (e) => {
         .map((t) => t.trim())
         .filter(Boolean),
     });
+    if (me?.private_mode) {
+      const wantPriv = $("metaPrivate").checked;
+      if (wantPriv !== privateItems.has(key)) {
+        await toggleItemsPrivate([key], wantPriv);
+      }
+    }
     $("editMeta").close();
     paintDetail();
     draw();
@@ -994,13 +1085,118 @@ function getVisiblePages() {
   return end > page ? [page, end] : [page];
 }
 
+function getTransMode() {
+  return opts.transMode === "panel" ? "panel" : "bubble";
+}
+
+function getTransOpacity() {
+  const val = Number(opts.transOpacity ?? 88);
+  return Math.max(50, Math.min(100, Number.isFinite(val) ? val : 88));
+}
+
+function setTransStatus(msg, autoClearMs = 0) {
+  if (transStatusTimer) {
+    clearTimeout(transStatusTimer);
+    transStatusTimer = null;
+  }
+  const el = $("transStatus");
+  if (!el) return;
+  el.textContent = msg || "";
+  el.hidden = !msg;
+  if (msg && autoClearMs > 0) {
+    transStatusTimer = setTimeout(() => {
+      transStatusTimer = null;
+      if (el.textContent === msg) {
+        el.textContent = "";
+        el.hidden = true;
+      }
+    }, autoClearMs);
+  }
+}
+
 function updateTransButtons() {
   if (!book) return;
   const pages = getVisiblePages();
   const hasAny = pages.some((i) => pageTranslations.has(transKey(book[0], i)));
+  const mode = getTransMode();
+  $("translateBtn").classList.toggle("active", autoTranslate);
+  $("translateBtn").textContent = autoTranslate ? "翻译:开" : "翻译";
   $("toggleTrans").hidden = !hasAny;
   $("retranslateBtn").hidden = !hasAny;
-  $("toggleTrans").textContent = showTranslation ? "原图" : "译文";
+  $("transModeBtn").hidden = !hasAny;
+  $("toggleTrans").textContent = showTranslation ? "隐藏译文" : "显示译文";
+  $("transModeBtn").textContent = mode === "panel" ? "气泡" : "对照栏";
+  $("transModeSelect").value = mode;
+  renderTransPanel();
+}
+
+async function editTranslationBlock(key, pageNum, idx) {
+  const entryData = pageTranslations.get(transKey(key, pageNum));
+  if (!entryData || !entryData.blocks?.[idx]) return;
+  const blocks = entryData.blocks;
+  const blk = blocks[idx];
+  const edited = prompt("校对译文（留空可删除此气泡）：", blk.trans);
+  if (edited === null) return;
+  const updated = blocks
+    .map((b, j) => (j === idx ? { ...b, trans: edited.trim() } : b))
+    .filter((b) => b.trans);
+  try {
+    const res = await request("/translate/" + key + "/" + pageNum + "/save", { blocks: updated });
+    pageTranslations.set(transKey(key, pageNum), {
+      mode: "blocks",
+      blocks: res.blocks || [],
+      image: "",
+    });
+    const wrap = $("pages").querySelector(`.pageWrap[data-page="${pageNum}"]`);
+    if (wrap) applyTranslationToWrap(wrap, key, pageNum);
+    renderTransPanel();
+  } catch (err) {
+    setTransStatus(err.message, 4000);
+  }
+}
+
+function renderTransPanel(highlight = null) {
+  const panel = $("transPanel");
+  const list = $("transPanelList");
+  if (!panel || !list) return;
+  if (!book || !showTranslation || getTransMode() !== "panel") {
+    panel.hidden = true;
+    return;
+  }
+  const pages = getVisiblePages();
+  const hasBlocks = pages.some((p) => {
+    const d = pageTranslations.get(transKey(book[0], p));
+    return d && d.mode !== "image" && d.blocks?.length;
+  });
+  if (!hasBlocks) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  list.replaceChildren();
+  for (const p of pages) {
+    const d = pageTranslations.get(transKey(book[0], p));
+    if (!d || d.mode === "image" || !d.blocks?.length) continue;
+    d.blocks.forEach((blk, idx) => {
+      const btn = make("button", "transItem");
+      btn.type = "button";
+      btn.dataset.page = String(p);
+      btn.dataset.idx = String(idx);
+      if (highlight && highlight.page === p && highlight.idx === idx) {
+        btn.classList.add("focused");
+      }
+      const head = make("div", "transItemHead", `${pages.length > 1 ? `P${p} · ` : ""}#${idx + 1}`);
+      const text = make("div", "transItemText", blk.trans);
+      btn.append(head, text);
+      if (blk.orig) btn.append(make("div", "transItemOrig", blk.orig));
+      btn.onclick = () => editTranslationBlock(book[0], p, idx);
+      list.append(btn);
+    });
+  }
+  if (highlight) {
+    const focused = list.querySelector(".transItem.focused");
+    if (focused) focused.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
 }
 
 function applyTranslationToWrap(wrap, key, pageNum) {
@@ -1031,31 +1227,87 @@ function applyTranslationToWrap(wrap, key, pageNum) {
   layer.replaceChildren();
   const blocks = entryData.blocks || [];
   layer.hidden = !showTranslation || !blocks.length;
+  const mode = getTransMode();
+  layer.style.setProperty("--trans-opacity", String(getTransOpacity() / 100));
+
   for (const [idx, blk] of blocks.entries()) {
+    if (mode === "panel") {
+      const pin = make("button", "transPin", String(idx + 1));
+      pin.type = "button";
+      pin.style.left = blk.x + "%";
+      pin.style.top = blk.y + "%";
+      pin.title = blk.trans + (blk.orig ? "\n原文：" + blk.orig : "");
+      pin.onclick = (e) => {
+        e.stopPropagation();
+        renderTransPanel({ page: pageNum, idx });
+      };
+      layer.append(pin);
+      continue;
+    }
+
     const div = make("div", "transBubble", blk.trans);
     div.style.left = blk.x + "%";
     div.style.top = blk.y + "%";
     div.style.width = blk.w + "%";
     div.style.height = blk.h + "%";
+    const textLen = Math.max(1, (blk.trans || "").length);
+    const areaFactor = Math.sqrt(Math.max(12, blk.w * blk.h) / textLen);
+    const computedPx = Math.max(9.5, Math.min(15, 7 + areaFactor * 1.15));
+    div.style.fontSize = computedPx.toFixed(1) + "px";
     div.title = (blk.orig ? "原文：" + blk.orig + "\n" : "") + "点击手动校对译文";
-    div.onclick = async (e) => {
+    div.onclick = (e) => {
       e.stopPropagation();
-      const edited = prompt("校对译文（留空可删除此气泡）：", blk.trans);
-      if (edited === null) return;
-      const updated = blocks.map((b, j) => (j === idx ? { ...b, trans: edited.trim() } : b)).filter((b) => b.trans);
-      try {
-        const res = await request("/translate/" + key + "/" + pageNum + "/save", { blocks: updated });
-        pageTranslations.set(transKey(key, pageNum), {
-          mode: "blocks",
-          blocks: res.blocks || [],
-          image: "",
-        });
-        applyTranslationToWrap(wrap, key, pageNum);
-      } catch (err) {
-        alert(err.message);
-      }
+      editTranslationBlock(key, pageNum, idx);
     };
     layer.append(div);
+  }
+}
+
+async function translatePageSilent(targetBook, pageNum, force = false) {
+  if (!targetBook || pageNum < 1 || pageNum > targetBook[2]) return false;
+  const k = transKey(targetBook[0], pageNum);
+  if (!force && pageTranslations.has(k)) return true;
+  if (translatingKeys.has(k)) return false;
+  translatingKeys.add(k);
+  try {
+    const res = await request("/translate/" + targetBook[0] + "/" + pageNum, { force });
+    if (book !== targetBook) return false;
+    pageTranslations.set(k, {
+      mode: res.mode || "blocks",
+      blocks: res.blocks || [],
+      image: res.image || "",
+    });
+    const wrap = $("pages").querySelector(`.pageWrap[data-page="${pageNum}"]`);
+    if (wrap) applyTranslationToWrap(wrap, targetBook[0], pageNum);
+    updateTransButtons();
+    return true;
+  } finally {
+    translatingKeys.delete(k);
+  }
+}
+
+async function ensureAutoTranslateForVisible() {
+  if (!autoTranslate || !book) return;
+  const targetBook = book;
+  const pages = getVisiblePages();
+  const pending = pages.filter((p) => !pageTranslations.has(transKey(targetBook[0], p)));
+  if (pending.length) {
+    setTransStatus("自动翻译中…");
+    try {
+      for (const p of pending) {
+        if (!autoTranslate || book !== targetBook) return;
+        await translatePageSilent(targetBook, p, false);
+      }
+      setTransStatus("已翻译", 2200);
+    } catch (err) {
+      setTransStatus("翻译失败：" + err.message, 4500);
+    }
+  }
+  const nextPage = pages[pages.length - 1] + 1;
+  if (autoTranslate && book === targetBook && nextPage <= targetBook[2]) {
+    if (!pageTranslations.has(transKey(targetBook[0], nextPage))) {
+      translatePageSilent(targetBook, nextPage, false).catch(() => {});
+    }
   }
 }
 
@@ -1063,36 +1315,49 @@ async function runTranslate(force = false) {
   if (!book) return;
   const targetBook = book;
   const pages = getVisiblePages();
-  $("translateBtn").disabled = true;
   $("retranslateBtn").disabled = true;
-  const prevLabel = $("translateBtn").textContent;
-  $("translateBtn").textContent = "翻译中…";
+  setTransStatus(force ? "重译中…" : "翻译中…");
   try {
     for (const i of pages) {
-      const res = await request("/translate/" + targetBook[0] + "/" + i, { force });
+      await translatePageSilent(targetBook, i, force);
       if (book !== targetBook) return;
-      pageTranslations.set(transKey(targetBook[0], i), {
-        mode: res.mode || "blocks",
-        blocks: res.blocks || [],
-        image: res.image || "",
-      });
     }
     showTranslation = true;
     for (const wrap of $("pages").querySelectorAll(".pageWrap")) {
-      const pNum = Number(wrap.dataset.page);
-      applyTranslationToWrap(wrap, targetBook[0], pNum);
+      applyTranslationToWrap(wrap, targetBook[0], Number(wrap.dataset.page));
     }
     updateTransButtons();
+    setTransStatus("已翻译", 2200);
   } catch (e) {
-    alert(e.message);
+    setTransStatus("翻译失败：" + e.message, 4500);
   } finally {
-    $("translateBtn").disabled = false;
     $("retranslateBtn").disabled = false;
-    $("translateBtn").textContent = prevLabel;
   }
 }
 
-$("translateBtn").onclick = () => runTranslate(false);
+function setTransMode(mode) {
+  opts.transMode = mode === "panel" ? "panel" : "bubble";
+  store.opts = JSON.stringify(opts);
+  if (book) {
+    for (const wrap of $("pages").querySelectorAll(".pageWrap")) {
+      applyTranslationToWrap(wrap, book[0], Number(wrap.dataset.page));
+    }
+  }
+  updateTransButtons();
+}
+
+$("translateBtn").onclick = () => {
+  if (!book) return;
+  autoTranslate = !autoTranslate;
+  if (autoTranslate) {
+    showTranslation = true;
+    updateTransButtons();
+    ensureAutoTranslateForVisible();
+  } else {
+    setTransStatus("已关闭自动翻译", 2000);
+    updateTransButtons();
+  }
+};
 $("retranslateBtn").onclick = () => runTranslate(true);
 $("toggleTrans").onclick = () => {
   showTranslation = !showTranslation;
@@ -1102,6 +1367,18 @@ $("toggleTrans").onclick = () => {
     }
   }
   updateTransButtons();
+};
+$("transModeBtn").onclick = () => setTransMode(getTransMode() === "panel" ? "bubble" : "panel");
+$("closeTransPanel").onclick = () => setTransMode("bubble");
+$("transModeSelect").onchange = () => setTransMode($("transModeSelect").value);
+$("transOpacity").oninput = () => {
+  opts.transOpacity = Number($("transOpacity").value);
+  store.opts = JSON.stringify(opts);
+  if (book) {
+    for (const layer of $("pages").querySelectorAll(".transLayer")) {
+      layer.style.setProperty("--trans-opacity", String(getTransOpacity() / 100));
+    }
+  }
 };
 
 function preloadAround(key, total, currentEnd) {
@@ -1232,9 +1509,12 @@ function applyDisplaySettings() {
   const br = Number(opts.bright ?? 100);
   const warm = Number(opts.warm ?? 0);
   const zoom = Number(opts.zoom ?? 100);
+  const op = getTransOpacity();
   $("brRange").value = String(br);
   $("warmRange").value = String(warm);
   $("zoomRange").value = String(zoom);
+  $("transOpacity").value = String(op);
+  $("transModeSelect").value = getTransMode();
   $("stage").style.setProperty("--reader-bright", String(br / 100));
   $("stage").style.setProperty("--reader-warm", String(warm / 100));
   $("stage").style.setProperty("--reader-zoom", String(zoom));
@@ -1317,8 +1597,12 @@ $("pretranslateBtn").onclick = async () => {
 };
 
 function openBook(b, n) {
-  $("back").textContent = detail ? "‹ 详情" : "‹ 书架";
+  $("back").textContent = detail ? "‹ 详情" : "‹ 返回书库";
   book = b;
+  autoTranslate = false;
+  translatingKeys.clear();
+  setTransStatus("");
+  $("transPanel").hidden = true;
   currentBookmarks = [];
   $("title").textContent = info(b).title;
   $("range").max = b[2];
@@ -1338,6 +1622,10 @@ function closeBook() {
   stopAutoTurn();
   $("autoTurn").value = "0";
   cleanupWebtoonObserver();
+  autoTranslate = false;
+  translatingKeys.clear();
+  setTransStatus("");
+  $("transPanel").hidden = true;
   book = null;
   $("reader").hidden = true;
   document.body.style.overflow = "";
@@ -1411,6 +1699,7 @@ function showWebtoon(n) {
           saveProgress(key, page);
           updateBookmarkButton();
           updateTransButtons();
+          ensureAutoTranslateForVisible();
         }
       }
     },
@@ -1476,6 +1765,7 @@ function show(n) {
   }
   updateBookmarkButton();
   updateTransButtons();
+  ensureAutoTranslateForVisible();
 }
 
 function turn(delta) {
@@ -1648,6 +1938,8 @@ function syncPrivateControls() {
   $("myLibPrivateWrap").hidden = !pm;
   $("exportPrivateWrap").hidden = !pm;
   $("clearPrivPw").hidden = !pm;
+  $("spaceBanner").hidden = !pm;
+  $("whoSpaceBadge").hidden = !pm;
   if (!pm) {
     $("connectPrivate").checked = false;
     $("myLibPrivate").checked = false;
@@ -1741,10 +2033,10 @@ async function enter(a) {
   progress = a.lib_private ? {} : JSON.parse(store["progress:" + a.name] || "{}");
   $("gate").hidden = true;
   $("login").hidden = false;
-  $("state").textContent = a.connected && a.lib_private ? "私密书库" : "未连接";
   $("profile").hidden = false;
-  $("profile").textContent = a.admin ? "管理" : "账号";
+  $("profile").textContent = a.admin ? "管理中心" : "账号与书库";
   $("secret").value = "";
+  updateHeaderState();
   syncPrivateControls();
   renderLocalRootChips();
   renderQuickLibraries();
@@ -2114,23 +2406,49 @@ $("importInput").onchange = async () => {
   }
 };
 
-$("profile").onclick = () => {
+function selectSettingsTab(tabName) {
+  const isAdmin = !!me?.admin;
+  let target = tabName;
+  if (!isAdmin && target?.startsWith("admin-")) target = "mylibs";
+  if (!target) target = isAdmin ? "admin-libs" : "mylibs";
+  activeSettingsTab = target;
+  for (const btn of $("settingsTabs").querySelectorAll("button")) {
+    const isAdminBtn = btn.classList.contains("adminTab");
+    btn.hidden = isAdminBtn && !isAdmin;
+    btn.classList.toggle("selected", btn.dataset.tab === target);
+  }
+  for (const panel of $("settings").querySelectorAll(".tabPanel")) {
+    panel.hidden = panel.dataset.panel !== target;
+  }
+  if (target === "mylibs") renderMyLibraries();
+  else if (target === "security") loadSessions();
+  else if (target === "admin-libs" && isAdmin) loadAdminLibraries();
+  else if (target === "admin-users" && isAdmin) users({});
+  else if (target === "admin-system" && isAdmin) {
+    loadTranslateConfig();
+    loadAuditLogs();
+  }
+}
+
+for (const btn of $("settingsTabs").querySelectorAll("button")) {
+  btn.onclick = () => selectSettingsTab(btn.dataset.tab);
+}
+
+function openSettingsModal(preferredTab = "") {
   $("notice").textContent = "";
   $("who").textContent = me.name + (me.admin ? " · 管理员" : me.editor ? " · 可编辑" : " · 只读");
   $("adminarea").hidden = !me.admin;
   syncPrivateControls();
   syncMyLibProtoFields();
   syncAdminLibProtoFields();
-  renderMyLibraries();
+  const nextTab = preferredTab || activeSettingsTab || (me.admin ? "admin-libs" : "mylibs");
+  selectSettingsTab(nextTab);
   $("settings").showModal();
-  loadSessions();
-  if (me.admin) {
-    users({});
-    loadAdminLibraries();
-    loadTranslateConfig();
-    loadAuditLogs();
-  }
-};
+}
+
+$("profile").onclick = () => openSettingsModal();
+$("openLibSettings").onclick = () =>
+  openSettingsModal(me?.admin ? "admin-libs" : "mylibs");
 $("dismiss").onclick = () => $("settings").close();
 $("settings").onclose = () => {
   $("newuser").reset();
@@ -2594,6 +2912,18 @@ $("pdfSearchBtn").onclick = async () => {
     box.replaceChildren(make("span", "", err.message));
   }
 };
+function updateDocPrivateButton() {
+  if (!entry || !me?.private_mode) {
+    $("docPrivateBtn").hidden = true;
+    return;
+  }
+  const isPriv = privateItems.has(entry[0]);
+  $("docPrivateBtn").hidden = false;
+  $("docPrivateBtn").textContent = isPriv ? "移出独立空间" : "归入独立空间";
+}
+$("docPrivateBtn").onclick = () =>
+  entry && toggleItemsPrivate([entry[0]], !privateItems.has(entry[0]));
+
 $("docDownload").onclick = () => {
   if (entry) location.href = `/download/doc/${entry[0]}`;
 };
@@ -2614,7 +2944,7 @@ async function openDoc(b, success = "") {
   $("annotations").textContent = "";
   $("pdfHits").replaceChildren();
   $("pdfSearch").value = "";
-  for (const id of ["mdMode", "docDownload", "pdfTools", "pdfHits", "docBackups", "epubBar", "wordMode", "typeTools", "paging", "edit", "sync", "preview"]) {
+  for (const id of ["mdMode", "docPrivateBtn", "docDownload", "pdfTools", "pdfHits", "docBackups", "epubBar", "wordMode", "typeTools", "paging", "edit", "sync", "preview"]) {
     $(id).hidden = true;
   }
   statusBox.textContent = "正在打开…";
@@ -2634,6 +2964,7 @@ async function openDoc(b, success = "") {
     const editable = doc.kind !== "pdf" && doc.kind !== "epub" && me.editor && (!isWord() || readable);
     $("edit").hidden = !editable;
     $("docDownload").hidden = false;
+    updateDocPrivateButton();
     $("docBackups").hidden = !(me.editor && ["txt", "md", "doc", "docx"].includes(doc.kind));
     $("edit").textContent = "编辑";
     renderDoc();
