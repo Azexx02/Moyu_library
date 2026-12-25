@@ -99,11 +99,27 @@ def ensure_tls_cert(config: Config) -> bool:
     return True
 
 
+def _ensure_default_admin_dir(config: Config) -> None:
+    """Best-effort create <root>/admin when using a single unlabelled local root."""
+    if len(config.local_roots) != 1:
+        return
+    labels = config.local_root_labels
+    if labels and labels[0][0] != str(labels[0][1]):
+        return
+    root = config.local_roots[0]
+    try:
+        if root.is_dir():
+            (root / "admin").mkdir(exist_ok=True)
+    except OSError:
+        pass
+
+
 def ensure_admin(config: Config) -> str | None:
     """Ensure the admin account exists in SQLite."""
     from moyu.accounts import AccountService
     from moyu.db import Database
 
+    _ensure_default_admin_dir(config)
     db = Database(config.state_dir)
     try:
         accounts = AccountService(db, config)

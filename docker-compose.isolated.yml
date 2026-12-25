@@ -42,7 +42,7 @@ services:
     volumes:
       - moyu_data:/var/lib/moyu
       - office_run:/run/moyu-office
-      - ./library:/library
+      - ./library/admin:/library/admin
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       MOYU_HOST: "0.0.0.0"
