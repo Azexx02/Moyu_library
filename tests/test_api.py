@@ -1,0 +1,458 @@
+"""End-to-end API tests covering SMB mock, Local dir + CBZ, progress sync, metadata, admin, and translation."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import ipaddress
+import ntpath
+import os
+import tempfile
+import types
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+import pymupdf
+from aiohttp.test_utils import TestClient, TestServer
+from PIL import Image
+
+from moyu import storage
+from moyu.config import Config
+from moyu.entrypoint import ensure_admin, ensure_tls_cert
+from moyu.server import ACCOUNTS_KEY, TRANSLATOR_KEY, create_app
+
+
+def _build_mock_smbclient(root: Path) -> types.SimpleNamespace:
+    def local(smb_path: str) -> Path:
+        return root / ntpath.basename(smb_path)
+
+    return types.SimpleNamespace(
+        ClientConfig=lambda **kw: None,
+        reset_connection_cache=lambda *a, **kw: None,
+        scandir=lambda path, **kw: os.scandir(root),
+        open_file=lambda path, mode="rb", **kw: local(path).open(mode),
+        replace=lambda src, dst, **kw: local(src).replace(local(dst)),
+        remove=lambda path, **kw: local(path).unlink(),
+    )
+
+
+def _sample_jpeg_bytes(color: str = "red") -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (200, 300), color).save(buf, "JPEG")
+    return buf.getvalue()
+
+
+class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmpdir.name)
+        self.root = self.folder / "share"
+        self.root.mkdir()
+        self.local_root = self.folder / "library"
+        self.local_root.mkdir()
+
+        # Local library contains a CBZ comic archive
+        cbz_path = self.local_root / "[社团] テスト作品 [日本語].cbz"
+        with zipfile.ZipFile(cbz_path, "w") as zf:
+            zf.writestr("1.jpg", _sample_jpeg_bytes("blue"))
+            zf.writestr("2.jpg", _sample_jpeg_bytes("green"))
+
+        (self.root / "a.txt").write_bytes(b"hello")
+        for name in (".thumb", "2.webp", "1.webp", "10.webp"):
+            (self.root / name).write_bytes(b"RIFF1234WEBP" + name.encode())
+        Image.new("RGB", (600, 900), "red").save(self.root / "1.webp")
+
+        mock_smb = _build_mock_smbclient(self.root)
+        self.smb_patches = [mock.patch.object(storage, "smbclient", mock_smb)]
+        for patcher in self.smb_patches:
+            patcher.start()
+
+        self.config = Config(
+            host="0.0.0.0",
+            port=8443,
+            allowed_client_nets=(ipaddress.ip_network("127.0.0.0/8"),),
+            allowed_nas_nets=(ipaddress.ip_network("127.0.0.0/8"),),
+            allowed_hosts=("192.168.1.170:8443",),
+            local_roots=(self.local_root,),
+            state_dir=self.folder,
+            tls_enabled=True,
+            cert_file=self.folder / "certs" / "cert.pem",
+            key_file=self.folder / "certs" / "key.pem",
+            cookie_secure=True,
+        )
+        self.app = create_app(self.config)
+        self.app[ACCOUNTS_KEY].create_user("admin", "test-password", admin=True, editor=True)
+
+        self.server = TestServer(self.app)
+        self.client = TestClient(self.server)
+        await self.client.start_server()
+        self.headers = {
+            "Origin": "https://192.168.1.170:8443",
+            "Host": "192.168.1.170:8443",
+            "X-Moyu": "1",
+        }
+
+    async def asyncTearDown(self) -> None:
+        await self.client.close()
+        for patcher in self.smb_patches:
+            patcher.stop()
+        self.tmpdir.cleanup()
+
+    async def _api(self, path: str, data=None, status: int = 200):
+        if data is not None:
+            resp = await self.client.post(path, headers=self.headers, json=data)
+        else:
+            resp = await self.client.get(path, headers=self.headers)
+        text = await resp.text()
+        self.assertEqual(resp.status, status, f"{path}: {resp.status} {text}")
+        if path == "/signin" and status == 200:
+            self.headers["Cookie"] = "moyu2=" + resp.cookies["moyu2"].value
+        return await resp.json()
+
+    async def test_health_endpoint(self) -> None:
+        resp = await self.client.get("/health")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(await resp.json(), {"status": "ok"})
+
+    async def test_full_user_and_library_workflow(self) -> None:
+        login = {
+            "path": r"\\127.0.0.1\share",
+            "user": "mock",
+            "pw": "test-nas-secret",
+            "save": True,
+        }
+        await self._api("/connect", login, 401)
+
+        bad = await self.client.post(
+            "/signin",
+            headers={**self.headers, "Content-Type": "application/json"},
+            data="{not-json",
+        )
+        self.assertEqual(bad.status, 400)
+
+        signin_res = await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        self.assertEqual(signin_res["local_roots"], [str(self.local_root)])
+        await self._api(
+            "/admin",
+            {"action": "create", "name": "reader", "pw": "test-reader", "editor": False},
+        )
+        result = await self._api("/connect", login)
+        self.assertNotIn("test-nas-secret", str(result))
+
+        await self._api("/logout", {})
+        await self._api("/connect", {**login, "pw": ""})
+        await asyncio.sleep(0.1)
+
+        items = (await self._api("/books"))["items"]
+        txt_key = items[0][0]
+        doc_url = "/doc/" + txt_key
+        book_item = items[1]
+        self.assertEqual(book_item[2], 3)
+
+        img_resp = await self.client.get(f"/image/{book_item[0]}/3", headers=self.headers)
+        self.assertTrue((await img_resp.read()).endswith(b"10.webp"))
+
+        thumb_resp = await self.client.get(f"/thumb/{book_item[0]}/1", headers=self.headers)
+        self.assertEqual(thumb_resp.status, 200)
+        self.assertTrue((await thumb_resp.read()).startswith(b"\xff\xd8"))
+
+        pdf_doc = pymupdf.open()
+        pdf_doc.new_page()
+        pdf_doc.save(self.root / "demo.pdf")
+        pdf_doc.close()
+
+        await self._api("/refresh", {})
+        await asyncio.sleep(0.1)
+        pdf_key = next(
+            b[0] for b in (await self._api("/books"))["items"] if b[1] == "demo.pdf"
+        )
+        self.assertEqual((await self._api(f"/doc/{pdf_key}"))["pages"], 1)
+        await self._api(f"/doc/{pdf_key}", {}, 403)
+
+        # Shelves, custom title/lang metadata, tags, rename, progress sync
+        bk = book_item[0]
+        await self._api("/shelves", {"action": "create", "name": "A"})
+        await self._api(
+            "/shelves",
+            {
+                "action": "save",
+                "name": "A",
+                "key": bk,
+                "title": "自定义书名",
+                "lang": "中文",
+                "tags": ["春日", "随笔"],
+                "author": "作者",
+                "intro": "简介",
+            },
+        )
+        await self._api("/shelves", {"action": "rename", "old": "A", "name": "B"})
+        await self._api("/progress", {"key": bk, "page": 2, "time": 1700000000000})
+        books_res = await self._api("/books")
+        self.assertEqual(books_res["meta"][bk]["shelf"], "B")
+        self.assertEqual(books_res["meta"][bk]["title"], "自定义书名")
+        self.assertEqual(books_res["meta"][bk]["lang"], "中文")
+        self.assertEqual(books_res["progress"][bk]["page"], 2)
+
+        # Edit TXT with backup and conflict check
+        doc_meta = await self._api(doc_url)
+        doc_meta["text"] = "修改"
+        await self._api(doc_url, doc_meta)
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "修改")
+        self.assertEqual(next(self.root.glob("*.bak")).read_bytes(), b"hello")
+        await self._api(doc_url, doc_meta, 409)
+
+        # Password change re-encrypts saved NAS password
+        await self._api("/password", {"old": "test-password", "pw": "changed-password"})
+        await self._api("/exit", {})
+        await self._api("/me", None, 401)
+
+        # Reader role isolation
+        reader_info = await self._api("/signin", {"name": "reader", "pw": "test-reader"})
+        self.assertFalse(reader_info["history"])
+        await self._api("/admin", {}, 403)
+        await self._api("/connect", login)
+        await asyncio.sleep(0.1)
+        await self._api(doc_url, doc_meta, 403)
+        reader_books = await self._api("/books")
+        self.assertFalse(reader_books["meta"])
+        self.assertFalse(reader_books["shelves"])
+        self.assertFalse(reader_books["progress"])
+
+        # Admin password still decrypts saved NAS password and preserves catalog
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "admin", "pw": "changed-password"})
+        await self._api("/connect", {**login, "pw": ""})
+        await asyncio.sleep(0.1)
+        self.assertEqual((await self._api("/books"))["meta"][bk]["tags"], ["春日", "随笔"])
+
+        await self._api("/shelves", {"action": "remove", "old": "B"})
+        self.assertEqual((await self._api("/books"))["meta"][bk]["shelf"], "")
+
+        # Admin can toggle admin role and delete user
+        await self._api("/admin", {"action": "admin", "name": "reader"})
+        users_after = (await self._api("/admin", {}))["users"]
+        reader_row = next(u for u in users_after if u["name"] == "reader")
+        self.assertEqual(reader_row["admin"], 1)
+        await self._api("/admin", {"action": "delete", "name": "reader"})
+        users_final = (await self._api("/admin", {}))["users"]
+        self.assertFalse(any(u["name"] == "reader" for u in users_final))
+
+    async def test_local_cbz_and_translation_endpoints(self) -> None:
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        await self._api(
+            "/connect", {"protocol": "local", "path": str(self.local_root)}
+        )
+        await asyncio.sleep(0.1)
+        res = await self._api("/books")
+        self.assertEqual(res["protocol"], "local")
+        self.assertEqual(len(res["items"]), 1)
+        book_key = res["items"][0][0]
+        self.assertEqual(res["parsed"][book_key]["lang"], "日本語")
+        self.assertEqual(res["parsed"][book_key]["title"], "テスト作品")
+
+        # Configure translation API & mock Vision response
+        cfg = await self._api(
+            "/translate/config",
+            {
+                "engine": "vision_llm",
+                "api_base": "https://api.example.com/v1",
+                "api_key": "sk-test",
+                "model": "gpt-4o-mini",
+                "target_lang": "简体中文",
+            },
+        )
+        self.assertTrue(cfg["enabled"])
+        self.assertTrue(cfg["has_key"])
+
+        fake_blocks = [
+            {"x": 5.0, "y": 5.0, "w": 30.0, "h": 15.0, "orig": "テスト", "trans": "测试"}
+        ]
+        with mock.patch.object(
+            self.app[TRANSLATOR_KEY], "_call_vision_api", return_value=fake_blocks
+        ):
+            tr = await self._api(f"/translate/{book_key}/1", {"force": False})
+            self.assertEqual(tr["blocks"], fake_blocks)
+            self.assertFalse(tr["cached"])
+            tr2 = await self._api(f"/translate/{book_key}/1", {"force": False})
+            self.assertTrue(tr2["cached"])
+
+    async def test_favorites_bookmarks_batch_backups_and_pwa(self) -> None:
+        # PWA static assets are publicly accessible
+        for asset in ("/manifest.json", "/icon.svg", "/sw.js"):
+            resp = await self.client.get(asset, headers=self.headers)
+            self.assertEqual(resp.status, 200, asset)
+
+        # Put an editable txt file in local library
+        (self.local_root / "memo.txt").write_text("v1", encoding="utf-8")
+
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        await self._api("/connect", {"protocol": "local", "path": str(self.local_root)})
+        await asyncio.sleep(0.1)
+
+        items = (await self._api("/books"))["items"]
+        book_key = next(b[0] for b in items if b[2] > 0)
+        txt_key = next(b[0] for b in items if b[1] == "memo.txt")
+
+        # Favorite toggle
+        fav_res = await self._api("/shelves", {"action": "favorite", "key": book_key})
+        self.assertTrue(fav_res["meta"][book_key]["favorite"])
+
+        # Batch auto_meta and add_tags
+        await self._api(
+            "/shelves",
+            {"action": "batch", "op": "auto_meta", "keys": [book_key]},
+        )
+        batch_tags = await self._api(
+            "/shelves",
+            {"action": "batch", "op": "add_tags", "keys": [book_key], "tags": ["精选"]},
+        )
+        self.assertEqual(batch_tags["meta"][book_key]["title"], "テスト作品")
+        self.assertIn("精选", batch_tags["meta"][book_key]["tags"])
+
+        # Bookmarks CRUD
+        bm = await self._api(
+            f"/bookmarks/{book_key}",
+            {"action": "add", "page": 1, "note": "开篇"},
+        )
+        self.assertEqual(len(bm["bookmarks"]), 1)
+        self.assertEqual(bm["bookmarks"][0]["note"], "开篇")
+        bm_get = await self._api(f"/bookmarks/{book_key}")
+        self.assertEqual(len(bm_get["bookmarks"]), 1)
+        bm_del = await self._api(
+            f"/bookmarks/{book_key}", {"action": "remove", "page": 1}
+        )
+        self.assertEqual(bm_del["bookmarks"], [])
+
+        # .bak backup list, restore, and delete
+        meta = await self._api(f"/doc/{txt_key}")
+        meta["text"] = "v2"
+        save_res = await self._api(f"/doc/{txt_key}", meta)
+        bak_name = save_res["backup"]
+        self.assertEqual((self.local_root / "memo.txt").read_text(encoding="utf-8"), "v2")
+
+        baks = (await self._api(f"/doc/{txt_key}/backups"))["backups"]
+        self.assertEqual(baks[0]["name"], bak_name)
+
+        restore_res = await self._api(
+            f"/doc/{txt_key}/backups", {"action": "restore", "name": bak_name}
+        )
+        self.assertEqual((self.local_root / "memo.txt").read_text(encoding="utf-8"), "v1")
+        self.assertTrue(restore_res["backup"].endswith(".bak"))
+
+        del_res = await self._api(
+            f"/doc/{txt_key}/backups", {"action": "delete", "name": bak_name}
+        )
+        self.assertFalse(any(b["name"] == bak_name for b in del_res["backups"]))
+
+    async def test_comicinfo_upload_download_export_sessions_audit_and_bubble_edit(self) -> None:
+        from aiohttp import FormData
+
+        # ComicInfo.xml inside a local CBZ archive
+        cbz_ci = self.local_root / "ci_book.cbz"
+        with zipfile.ZipFile(cbz_ci, "w") as zf:
+            zf.writestr("1.jpg", _sample_jpeg_bytes("red"))
+            zf.writestr(
+                "ComicInfo.xml",
+                b"<ComicInfo><Title>CI Title</Title><Writer>CI Author</Writer>"
+                b"<Summary>CI Intro</Summary><LanguageISO>ja</LanguageISO><Tags>tag1,tag2</Tags></ComicInfo>",
+            )
+        # Markdown document
+        (self.local_root / "notes.md").write_bytes(b"# Hello\nWorld")
+
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        await self._api("/connect", {"protocol": "local", "path": str(self.local_root)})
+        await asyncio.sleep(0.15)
+
+        res = await self._api("/books")
+        ci_key = next(b[0] for b in res["items"] if b[1] == "ci_book.cbz")
+        md_key = next(b[0] for b in res["items"] if b[1] == "notes.md")
+        self.assertEqual(res["parsed"][ci_key]["title"], "CI Title")
+        self.assertEqual(res["parsed"][ci_key]["author"], "CI Author")
+        self.assertEqual(res["parsed"][ci_key]["lang"], "日本語")
+        self.assertEqual(res["parsed"][ci_key]["intro"], "CI Intro")
+        self.assertEqual(res["parsed"][ci_key]["tags"], ["tag1", "tag2"])
+
+        # Manual translation bubble save endpoint
+        saved_tr = await self._api(
+            f"/translate/{ci_key}/1/save",
+            {"blocks": [{"x": 10, "y": 20, "w": 30, "h": 12, "orig": "原文", "trans": "手动译文"}]},
+        )
+        self.assertEqual(saved_tr["blocks"][0]["trans"], "手动译文")
+
+        # Markdown read/edit
+        md_meta = await self._api(f"/doc/{md_key}")
+        self.assertEqual(md_meta["kind"], "md")
+        md_meta["text"] = "# Updated\nBody"
+        await self._api(f"/doc/{md_key}", md_meta)
+        self.assertEqual((self.local_root / "notes.md").read_text(encoding="utf-8"), "# Updated\nBody")
+
+        # Download original doc
+        dl = await self.client.get(f"/download/doc/{md_key}", headers=self.headers)
+        self.assertEqual(dl.status, 200)
+        self.assertEqual(await dl.read(), b"# Updated\nBody")
+        self.assertIn("attachment", dl.headers.get("Content-Disposition", ""))
+
+        # Upload new file & duplicate 409
+        form = FormData()
+        form.add_field("file", b"uploaded-text", filename="up.txt", content_type="text/plain")
+        up = await self.client.post("/upload", headers=self.headers, data=form)
+        self.assertEqual(up.status, 200)
+        self.assertEqual((self.local_root / "up.txt").read_bytes(), b"uploaded-text")
+
+        form2 = FormData()
+        form2.add_field("file", b"dup", filename="up.txt", content_type="text/plain")
+        dup = await self.client.post("/upload", headers=self.headers, data=form2)
+        self.assertEqual(dup.status, 409)
+
+        # Export & import personal data
+        await self._api("/shelves", {"action": "create", "name": "ExpShelf"})
+        await self._api("/progress", {"key": ci_key, "page": 1, "time": 1700000000000})
+        exported = await self._api("/profile/export")
+        self.assertIn("ExpShelf", exported["shelves"])
+        imp = await self._api("/profile/import", exported)
+        self.assertTrue(imp["ok"])
+
+        # Sessions & audit log
+        sess = await self._api("/sessions")
+        self.assertTrue(any(s["current"] for s in sess["sessions"]))
+        audit = await self._api("/audit?limit=20")
+        self.assertTrue(any(log["event"] == "signin_ok" for log in audit["logs"]))
+        self.assertTrue(any(log["event"] == "file_uploaded" for log in audit["logs"]))
+
+    async def test_entrypoint_cert_admin_and_cli_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            cfg = Config(
+                host="127.0.0.1",
+                state_dir=state,
+                tls_enabled=True,
+                cert_file=state / "certs" / "cert.pem",
+                key_file=state / "certs" / "key.pem",
+                cert_sans=("moyu.local",),
+            )
+            self.assertTrue(ensure_tls_cert(cfg))
+            self.assertTrue(cfg.cert_file.exists())
+            self.assertTrue(cfg.key_file.exists())
+            self.assertFalse(ensure_tls_cert(cfg))
+
+            generated = ensure_admin(cfg)
+            self.assertIsNotNone(generated)
+            self.assertIsNone(ensure_admin(cfg))
+
+            # Verify CLI password reset works on admin
+            from moyu.accounts import AccountService
+            from moyu.db import Database
+
+            db = Database(state)
+            try:
+                svc = AccountService(db, cfg)
+                svc.reset_password_cli("admin", "new-strong-password-123")
+                self.assertIsNotNone(svc.get_user("admin"))
+            finally:
+                db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

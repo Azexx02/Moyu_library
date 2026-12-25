@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moyu-web"
+version = "1.0.0"
+description = "墨屿私人书房 — 局域网 NAS 漫画与文档阅读器"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.10,<4",
+    "cryptography>=42",
+    "lxml>=5",
+    "pillow>=10",
+    "pymupdf>=1.24",
+    "smbprotocol>=1.14",
+]
+
+[tool.setuptools.packages.find]
+include = ["moyu*"]
+
+[tool.setuptools.package-data]
+moyu = ["static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]

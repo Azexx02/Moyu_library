@@ -1,0 +1,877 @@
+"""Unified storage backends for SMB shares, local directories, and WebDAV."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import http.client
+import io
+import ipaddress
+import ntpath
+import os
+import posixpath
+import re
+import secrets
+import socket
+import ssl
+import tempfile
+import time
+import urllib.parse
+import zipfile
+from collections import OrderedDict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterator
+
+from lxml import etree as ET
+
+from moyu.archives import ArchiveHandle, ZIP_EXTS, open_bytes_zip, open_path_archive
+from moyu.config import Config, is_ip_allowed
+
+try:
+    import smbclient
+except ImportError:  # pragma: no cover - allows unit tests without smbprotocol
+    smbclient = None  # type: ignore[assignment]
+
+_INVALID_SEGMENT_RE = re.compile(r'[:*?"<>|\x00-\x1f]')
+_DAV_NS = {"d": "DAV:"}
+_ARCHIVE_CACHE_SIZE = 4
+
+
+@dataclass(frozen=True)
+class DirEntry:
+    """Normalized directory listing entry across storage protocols."""
+
+    name: str
+    is_dir: bool
+    is_file: bool
+
+
+def require_smbclient() -> Any:
+    """Return the smbclient module or raise a helpful error if missing."""
+    if smbclient is None:
+        raise RuntimeError(
+            "smbprotocol is not installed; install dependencies from requirements.txt"
+        )
+    return smbclient
+
+
+def configure_smb() -> None:
+    """Apply global SMB client settings at server startup."""
+    if smbclient is None:
+        return
+    smbclient.ClientConfig(skip_dfs=True)
+
+
+def _check_not_unwanted_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address, config: Config
+) -> None:
+    if not is_ip_allowed(ip, config.allowed_nas_nets):
+        raise ValueError("目标地址不在允许的网段内。")
+
+    if ip.is_loopback or ip.is_link_local:
+        explicit_match = any(
+            ip.version == net.version
+            and ip in net
+            and net.prefixlen >= 8
+            and (net.is_loopback if ip.is_loopback else net.is_link_local)
+            for net in config.allowed_nas_nets
+        )
+        if not explicit_match:
+            raise ValueError("不允许连接回环或链路本地地址。")
+
+    for net in config.allowed_nas_nets:
+        if ip.version == net.version and ip in net:
+            if net.prefixlen < 31 and ip in (net.network_address, net.broadcast_address):
+                raise ValueError("目标地址不能是网络地址或广播地址。")
+
+    if config.host not in ("0.0.0.0", "::", ""):
+        try:
+            host_ip = ipaddress.ip_address(config.host)
+        except ValueError:
+            host_ip = None
+        if host_ip is not None and ip == host_ip:
+            raise ValueError("目标地址不能与服务器自身地址相同。")
+
+
+def validate_smb_path(path: str, config: Config) -> str:
+    """Validate and normalize an SMB path against configured allowed NAS networks."""
+    cleaned = re.sub(r"^smb://", "", path.strip(), flags=re.I).replace("/", "\\").strip("\\")
+    parts = cleaned.split("\\")
+    if len(parts) < 2 or any(
+        not part or part in (".", "..") or _INVALID_SEGMENT_RE.search(part)
+        for part in parts
+    ):
+        raise ValueError("无效的 SMB 共享路径。")
+
+    ip = ipaddress.IPv4Address(parts[0])
+    _check_not_unwanted_ip(ip, config)
+    return "\\\\" + cleaned
+
+
+def validate_local_path(raw_path: str, config: Config) -> Path:
+    """Validate a local directory path against configured ``MOYU_LOCAL_ROOTS``."""
+    if not config.local_roots:
+        raise ValueError("服务器未启用本地目录（请配置 MOYU_LOCAL_ROOTS）。")
+
+    cleaned = raw_path.strip()
+    if cleaned.lower().startswith("local://"):
+        cleaned = cleaned[8:]
+    if not cleaned or "\x00" in cleaned:
+        raise ValueError("无效的本地目录路径。")
+
+    candidate = Path(cleaned)
+    roots = [root.resolve() for root in config.local_roots]
+    if not candidate.is_absolute():
+        if len(roots) == 1:
+            candidate = roots[0] / candidate
+        else:
+            raise ValueError("配置了多个本地根目录，请填写完整绝对路径。")
+
+    resolved = candidate.resolve()
+    if not any(resolved == root or resolved.is_relative_to(root) for root in roots):
+        raise ValueError("目录不在允许的本地根目录范围内。")
+    if not resolved.exists() or not resolved.is_dir():
+        raise ValueError("本地目录不存在或无法访问。")
+    return resolved
+
+
+def validate_webdav_url(raw_url: str, config: Config) -> str:
+    """Validate and normalize a WebDAV URL with SSRF protection."""
+    cleaned = raw_url.strip()
+    if cleaned.lower().startswith("dav://"):
+        cleaned = "http://" + cleaned[6:]
+    elif cleaned.lower().startswith("davs://"):
+        cleaned = "https://" + cleaned[7:]
+
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("无效的 WebDAV 地址（需以 http:// 或 https:// 开头）。")
+    if parsed.query or parsed.fragment:
+        raise ValueError("WebDAV 目录地址不能包含查询参数或片段。")
+
+    hostname = parsed.hostname
+    if not config.allow_public_webdav:
+        try:
+            direct_ip = ipaddress.ip_address(hostname)
+            if isinstance(direct_ip, ipaddress.IPv6Address) and direct_ip.ipv4_mapped:
+                direct_ip = direct_ip.ipv4_mapped
+            _check_not_unwanted_ip(direct_ip, config)
+        except ValueError as exc:
+            # Re-raise if it was our validation error rather than non-IP hostname
+            if "目标地址" in str(exc) or "回环" in str(exc):
+                raise
+            try:
+                infos = socket.getaddrinfo(hostname, parsed.port or (443 if scheme == "https" else 80))
+            except socket.gaierror as gexc:
+                raise ValueError("无法解析 WebDAV 主机名。") from gexc
+            if not infos:
+                raise ValueError("无法解析 WebDAV 主机名。")
+            for info in infos:
+                addr = ipaddress.ip_address(info[4][0])
+                if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+                    addr = addr.ipv4_mapped
+                _check_not_unwanted_ip(addr, config)
+
+    # Normalize path keeping UTF-8 characters unescaped in display form
+    unquoted_path = urllib.parse.unquote(parsed.path or "/")
+    parts = [p for p in unquoted_path.split("/") if p]
+    if any(p in (".", "..") or "\\" in p or "\x00" in p for p in parts):
+        raise ValueError("无效的 WebDAV 路径。")
+    norm_path = "/" + "/".join(parts)
+    if parts:
+        norm_path += "/"
+
+    port_str = f":{parsed.port}" if parsed.port else ""
+    host_str = f"[{hostname}]" if ":" in hostname else hostname
+    return f"{scheme}://{host_str}{port_str}{norm_path}"
+
+
+def detect_protocol(path: str, explicit: str | None = None) -> str:
+    """Determine storage protocol from explicit override or path prefix."""
+    if explicit:
+        proto = explicit.strip().lower()
+        if proto in ("smb", "local", "webdav"):
+            return proto
+        raise ValueError("不支持的存储协议。")
+    raw = path.strip().lower()
+    if raw.startswith(("http://", "https://", "dav://", "davs://")):
+        return "webdav"
+    if raw.startswith("local://") or raw.startswith("/"):
+        return "local"
+    return "smb"
+
+
+def _backup_suffix() -> str:
+    return time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(4)
+
+
+def backup_name_pattern(filename: str) -> re.Pattern[str]:
+    """Return strict regex matching Moyu backup files for *filename*."""
+    return re.compile(rf"^{re.escape('.' + filename + '.')}(\d{{8}}-\d{{6}})-[0-9a-f]{{8}}\.bak$")
+
+
+class StorageBackend:
+    """Abstract interface implemented by SMB, Local, and WebDAV backends."""
+
+    protocol: str
+    root_path: str
+
+    @property
+    def display_name(self) -> str:
+        name = self.basename(self.root_path.rstrip("\\/"))
+        return name or self.root_path
+
+    def join(self, parent: str, child: str) -> str:
+        raise NotImplementedError
+
+    def dirname(self, path: str) -> str:
+        raise NotImplementedError
+
+    def basename(self, path: str) -> str:
+        raise NotImplementedError
+
+    def relative_path(self, path: str) -> str:
+        raise NotImplementedError
+
+    def list_dir(self, path: str) -> list[DirEntry]:
+        raise NotImplementedError
+
+    def read_bytes(self, path: str, max_bytes: int) -> bytes:
+        raise NotImplementedError
+
+    @contextlib.contextmanager
+    def open_archive(self, path: str, max_bytes: int) -> Iterator[zipfile.ZipFile]:
+        raise NotImplementedError
+
+    @contextlib.contextmanager
+    def open_archive_handle(self, path: str, max_bytes: int) -> Iterator[ArchiveHandle]:
+        with self.open_archive(path, max_bytes) as zf:
+            yield ArchiveHandle(zip_obj=zf)
+
+    def commit_bytes(self, path: str, old: bytes, data: bytes, max_bytes: int) -> str:
+        raise NotImplementedError
+
+    def write_new_file(self, path: str, data: bytes, max_bytes: int) -> None:
+        raise NotImplementedError
+
+    def delete_file(self, path: str) -> None:
+        raise NotImplementedError
+
+    def list_backups(self, path: str) -> list[dict[str, str]]:
+        """List hidden .bak backups generated for *path*, newest first."""
+        pattern = backup_name_pattern(self.basename(path))
+        results: list[dict[str, str]] = []
+        for entry in self.list_dir(self.dirname(path)):
+            if not entry.is_file:
+                continue
+            match = pattern.match(entry.name)
+            if match:
+                stamp = match.group(1)
+                display_time = (
+                    f"{stamp[0:4]}-{stamp[4:6]}-{stamp[6:8]} "
+                    f"{stamp[9:11]}:{stamp[11:13]}:{stamp[13:15]}"
+                )
+                results.append({"name": entry.name, "time": display_time})
+        results.sort(key=lambda item: item["name"], reverse=True)
+        return results
+
+    def close(self) -> None:
+        pass
+
+
+class SMBBackend(StorageBackend):
+    """SMB2/3 share backend backed by smbprotocol/smbclient."""
+
+    protocol = "smb"
+
+    def __init__(self, path: str, user: str, password: str) -> None:
+        self.root_path = path
+        self.opts: dict[str, Any] = {
+            "username": user,
+            "password": password,
+            "connection_cache": {},
+            "connection_timeout": 8,
+        }
+        self._archive_cache: OrderedDict[str, bytes] = OrderedDict()
+        self._spool_cache: OrderedDict[str, Path] = OrderedDict()
+
+    def join(self, parent: str, child: str) -> str:
+        return ntpath.join(parent, child)
+
+    def dirname(self, path: str) -> str:
+        return ntpath.dirname(path)
+
+    def basename(self, path: str) -> str:
+        return ntpath.basename(path)
+
+    def relative_path(self, path: str) -> str:
+        prefix = self.root_path.rstrip("\\") + "\\"
+        if path.startswith(prefix):
+            return path[len(prefix) :]
+        return ntpath.basename(path)
+
+    def list_dir(self, path: str) -> list[DirEntry]:
+        client = require_smbclient()
+        entries: list[DirEntry] = []
+        for entry in client.scandir(path, **self.opts):
+            entries.append(
+                DirEntry(
+                    name=entry.name,
+                    is_dir=entry.is_dir(follow_symlinks=False),
+                    is_file=entry.is_file(follow_symlinks=False),
+                )
+            )
+        return entries
+
+    def read_bytes(self, path: str, max_bytes: int) -> bytes:
+        client = require_smbclient()
+        with client.open_file(path, mode="rb", **self.opts) as fh:
+            data = fh.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"文件超过 {max_bytes // (1024 * 1024)} MiB。")
+        return data
+
+    @contextlib.contextmanager
+    def open_archive(self, path: str, max_bytes: int) -> Iterator[zipfile.ZipFile]:
+        data = self._archive_cache.get(path)
+        if data is None:
+            data = self.read_bytes(path, max_bytes)
+            self._archive_cache[path] = data
+            if len(self._archive_cache) > _ARCHIVE_CACHE_SIZE:
+                self._archive_cache.popitem(last=False)
+        else:
+            self._archive_cache.move_to_end(path)
+        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+            yield zf
+
+    def commit_bytes(self, path: str, old: bytes, data: bytes, max_bytes: int) -> str:
+        client = require_smbclient()
+        if len(data) > max_bytes:
+            raise ValueError("编辑结果超出容量限制。")
+        if data == old:
+            raise ValueError("内容没有变化。")
+
+        base = ntpath.dirname(path)
+        suffix = _backup_suffix()
+        backup = ntpath.join(base, f".{ntpath.basename(path)}.{suffix}.bak")
+        temp = ntpath.join(base, f".moyu-{suffix}.tmp")
+        created = False
+        try:
+            with client.open_file(temp, "xb", **self.opts) as out:
+                created = True
+                out.write(data)
+            if self.read_bytes(temp, max_bytes) != data:
+                raise ValueError("临时文件校验失败。")
+            with client.open_file(backup, "xb", **self.opts) as out:
+                out.write(old)
+            if self.read_bytes(backup, max_bytes) != old:
+                raise ValueError("备份校验失败。")
+            if self.read_bytes(path, max_bytes) != old:
+                raise ValueError("NAS 原件已经改变，请重新打开。")
+            client.replace(temp, path, **self.opts)
+            created = False
+        finally:
+            if created:
+                try:
+                    client.remove(temp, **self.opts)
+                except Exception:
+                    pass
+        return ntpath.basename(backup)
+
+    @contextlib.contextmanager
+    def open_archive_handle(self, path: str, max_bytes: int) -> Iterator[ArchiveHandle]:
+        if path.lower().endswith(ZIP_EXTS):
+            data = self._archive_cache.get(path)
+            if data is None:
+                data = self.read_bytes(path, max_bytes)
+                self._archive_cache[path] = data
+                if len(self._archive_cache) > _ARCHIVE_CACHE_SIZE:
+                    self._archive_cache.popitem(last=False)
+            else:
+                self._archive_cache.move_to_end(path)
+            handle = open_bytes_zip(data)
+            try:
+                yield handle
+            finally:
+                handle.close()
+            return
+
+        spooled = self._spool_cache.get(path)
+        if spooled is None or not spooled.exists():
+            data = self.read_bytes(path, max_bytes)
+            suffix = ntpath.splitext(path)[1].lower() or ".bin"
+            fd, tmp_name = tempfile.mkstemp(prefix="moyu-arc-", suffix=suffix)
+            os.close(fd)
+            spooled = Path(tmp_name)
+            spooled.write_bytes(data)
+            self._spool_cache[path] = spooled
+            if len(self._spool_cache) > 2:
+                _, old_path = self._spool_cache.popitem(last=False)
+                old_path.unlink(missing_ok=True)
+        else:
+            self._spool_cache.move_to_end(path)
+        handle = open_path_archive(spooled)
+        try:
+            yield handle
+        finally:
+            handle.close()
+
+    def write_new_file(self, path: str, data: bytes, max_bytes: int) -> None:
+        if len(data) > max_bytes:
+            raise ValueError(f"上传文件超过 {max_bytes // (1024 * 1024)} MiB。")
+        client = require_smbclient()
+        with client.open_file(path, "xb", **self.opts) as out:
+            out.write(data)
+
+    def delete_file(self, path: str) -> None:
+        client = require_smbclient()
+        client.remove(path, **self.opts)
+
+    def close(self) -> None:
+        self._archive_cache.clear()
+        for spooled in self._spool_cache.values():
+            spooled.unlink(missing_ok=True)
+        self._spool_cache.clear()
+        cache = self.opts.get("connection_cache")
+        if cache is not None and smbclient is not None:
+            try:
+                smbclient.reset_connection_cache(False, connection_cache=cache)
+            except Exception:
+                pass
+        self.opts.clear()
+
+
+class LocalBackend(StorageBackend):
+    """Sandboxed local filesystem backend restricted to ``root_path``."""
+
+    protocol = "local"
+
+    def __init__(self, root: Path) -> None:
+        self._root = root.resolve()
+        self.root_path = f"local://{self._root.as_posix()}"
+
+    def _resolve(self, path: str) -> Path:
+        raw = path[8:] if path.startswith("local://") else path
+        candidate = Path(raw).resolve()
+        if candidate != self._root and not candidate.is_relative_to(self._root):
+            raise ValueError("禁止访问根目录之外的文件。")
+        return candidate
+
+    def join(self, parent: str, child: str) -> str:
+        if "/" in child or "\\" in child or child in (".", "..") or "\x00" in child:
+            raise ValueError("无效的文件名。")
+        target = self._resolve(str(self._resolve(parent) / child))
+        return f"local://{target.as_posix()}"
+
+    def dirname(self, path: str) -> str:
+        target = self._resolve(path).parent
+        return f"local://{target.as_posix()}"
+
+    def basename(self, path: str) -> str:
+        raw = path[8:] if path.startswith("local://") else path
+        return Path(raw).name
+
+    def relative_path(self, path: str) -> str:
+        target = self._resolve(path)
+        return target.relative_to(self._root).as_posix()
+
+    def list_dir(self, path: str) -> list[DirEntry]:
+        directory = self._resolve(path)
+        entries: list[DirEntry] = []
+        with os.scandir(directory) as it:
+            for item in it:
+                # Skip symlinks that escape root
+                if item.is_symlink():
+                    try:
+                        self._resolve(item.path)
+                    except ValueError:
+                        continue
+                entries.append(
+                    DirEntry(
+                        name=item.name,
+                        is_dir=item.is_dir(follow_symlinks=False),
+                        is_file=item.is_file(follow_symlinks=False),
+                    )
+                )
+        return entries
+
+    def read_bytes(self, path: str, max_bytes: int) -> bytes:
+        target = self._resolve(path)
+        with target.open("rb") as fh:
+            data = fh.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"文件超过 {max_bytes // (1024 * 1024)} MiB。")
+        return data
+
+    @contextlib.contextmanager
+    def open_archive(self, path: str, max_bytes: int) -> Iterator[zipfile.ZipFile]:
+        target = self._resolve(path)
+        if target.stat().st_size > max_bytes:
+            raise ValueError(f"压缩包超过 {max_bytes // (1024 * 1024)} MiB。")
+        with zipfile.ZipFile(target, "r") as zf:
+            yield zf
+
+    @contextlib.contextmanager
+    def open_archive_handle(self, path: str, max_bytes: int) -> Iterator[ArchiveHandle]:
+        target = self._resolve(path)
+        if target.stat().st_size > max_bytes:
+            raise ValueError(f"压缩包超过 {max_bytes // (1024 * 1024)} MiB。")
+        handle = open_path_archive(target)
+        try:
+            yield handle
+        finally:
+            handle.close()
+
+    def write_new_file(self, path: str, data: bytes, max_bytes: int) -> None:
+        if len(data) > max_bytes:
+            raise ValueError(f"上传文件超过 {max_bytes // (1024 * 1024)} MiB。")
+        target = self._resolve(path)
+        with target.open("xb") as out:
+            out.write(data)
+
+    def commit_bytes(self, path: str, old: bytes, data: bytes, max_bytes: int) -> str:
+        if len(data) > max_bytes:
+            raise ValueError("编辑结果超出容量限制。")
+        if data == old:
+            raise ValueError("内容没有变化。")
+
+        target = self._resolve(path)
+        base = target.parent
+        suffix = _backup_suffix()
+        backup = base / f".{target.name}.{suffix}.bak"
+        temp = base / f".moyu-{suffix}.tmp"
+        created = False
+        try:
+            with temp.open("xb") as out:
+                created = True
+                out.write(data)
+            if temp.read_bytes() != data:
+                raise ValueError("临时文件校验失败。")
+            with backup.open("xb") as out:
+                out.write(old)
+            if backup.read_bytes() != old:
+                raise ValueError("备份校验失败。")
+            if target.read_bytes() != old:
+                raise ValueError("原件已经改变，请重新打开。")
+            os.replace(temp, target)
+            created = False
+        finally:
+            if created:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return backup.name
+
+    def delete_file(self, path: str) -> None:
+        target = self._resolve(path)
+        target.unlink()
+
+
+class WebDAVBackend(StorageBackend):
+    """WebDAV backend using stdlib HTTP client and lxml XML parsing."""
+
+    protocol = "webdav"
+
+    def __init__(
+        self,
+        root_url: str,
+        user: str,
+        password: str,
+        verify_tls: bool = True,
+        timeout: int = 15,
+    ) -> None:
+        self.root_path = root_url
+        self._parsed = urllib.parse.urlsplit(root_url)
+        self._verify_tls = verify_tls
+        self._timeout = timeout
+        self._headers: dict[str, str] = {}
+        if user or password:
+            token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+            self._headers["Authorization"] = f"Basic {token}"
+        self._archive_cache: OrderedDict[str, bytes] = OrderedDict()
+        self._spool_cache: OrderedDict[str, Path] = OrderedDict()
+
+    def _encode_url_path(self, path: str) -> str:
+        parts = urllib.parse.urlsplit(path)
+        return urllib.parse.quote(parts.path, safe="/")
+
+    def _connect(self) -> http.client.HTTPConnection:
+        host = self._parsed.hostname or ""
+        port = self._parsed.port
+        if self._parsed.scheme == "https":
+            ctx = ssl.create_default_context()
+            if not self._verify_tls:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            return http.client.HTTPSConnection(
+                host, port or 443, timeout=self._timeout, context=ctx
+            )
+        return http.client.HTTPConnection(host, port or 80, timeout=self._timeout)
+
+    def _request(
+        self,
+        method: str,
+        url: str,
+        body: bytes | None = None,
+        extra_headers: dict[str, str] | None = None,
+        max_response_bytes: int | None = None,
+    ) -> tuple[int, bytes]:
+        headers = dict(self._headers)
+        if extra_headers:
+            headers.update(extra_headers)
+        req_path = self._encode_url_path(url)
+        conn = self._connect()
+        try:
+            conn.request(method, req_path, body=body, headers=headers)
+            resp = conn.getresponse()
+            if max_response_bytes is not None:
+                data = resp.read(max_response_bytes + 1)
+                if len(data) > max_response_bytes:
+                    raise ValueError(
+                        f"文件超过 {max_response_bytes // (1024 * 1024)} MiB。"
+                    )
+            else:
+                data = resp.read()
+            return resp.status, data
+        finally:
+            conn.close()
+
+    def _build_url(self, decoded_path: str) -> str:
+        scheme = self._parsed.scheme
+        hostname = self._parsed.hostname or ""
+        host_str = f"[{hostname}]" if ":" in hostname else hostname
+        port_str = f":{self._parsed.port}" if self._parsed.port else ""
+        return f"{scheme}://{host_str}{port_str}{decoded_path}"
+
+    def join(self, parent: str, child: str) -> str:
+        base = urllib.parse.urlsplit(parent).path.rstrip("/")
+        return self._build_url(f"{base}/{child}")
+
+    def dirname(self, path: str) -> str:
+        p = urllib.parse.urlsplit(path).path.rstrip("/")
+        parent = posixpath.dirname(p)
+        if not parent.endswith("/"):
+            parent += "/"
+        return self._build_url(parent)
+
+    def basename(self, path: str) -> str:
+        return posixpath.basename(urllib.parse.urlsplit(path).path.rstrip("/"))
+
+    def relative_path(self, path: str) -> str:
+        root_p = urllib.parse.urlsplit(self.root_path).path.rstrip("/") + "/"
+        cur_p = urllib.parse.urlsplit(path).path
+        if cur_p.startswith(root_p):
+            return cur_p[len(root_p) :]
+        return posixpath.basename(cur_p.rstrip("/"))
+
+    def list_dir(self, path: str) -> list[DirEntry]:
+        target = path if path.endswith("/") else path + "/"
+        propfind_body = (
+            b'<?xml version="1.0" encoding="utf-8"?>'
+            b'<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>'
+        )
+        status, data = self._request(
+            "PROPFIND",
+            target,
+            body=propfind_body,
+            extra_headers={"Depth": "1", "Content-Type": "application/xml; charset=utf-8"},
+            max_response_bytes=8 * 1024 * 1024,
+        )
+        if status == 401:
+            raise PermissionError("WebDAV authentication failed")
+        if status == 403:
+            raise PermissionError("WebDAV access denied")
+        if status not in (200, 207):
+            raise OSError(f"WebDAV PROPFIND failed with HTTP {status}")
+
+        parser = ET.XMLParser(resolve_entities=False, no_network=True)
+        root = ET.fromstring(data, parser)
+        target_path = urllib.parse.unquote(urllib.parse.urlsplit(target).path).rstrip("/")
+
+        entries: list[DirEntry] = []
+        for response in root.xpath(".//d:response", namespaces=_DAV_NS):
+            href_el = response.find("d:href", namespaces=_DAV_NS)
+            if href_el is None or not href_el.text:
+                continue
+            href_path = urllib.parse.unquote(urllib.parse.urlsplit(href_el.text).path)
+            norm = href_path.rstrip("/")
+            if norm == target_path:
+                continue
+            name = posixpath.basename(norm)
+            if not name or name in (".", ".."):
+                continue
+            is_dir = bool(
+                response.xpath(
+                    ".//d:prop/d:resourcetype/d:collection", namespaces=_DAV_NS
+                )
+            )
+            entries.append(DirEntry(name=name, is_dir=is_dir, is_file=not is_dir))
+        return entries
+
+    def read_bytes(self, path: str, max_bytes: int) -> bytes:
+        status, data = self._request("GET", path, max_response_bytes=max_bytes)
+        if status == 401:
+            raise PermissionError("WebDAV authentication failed")
+        if status == 403:
+            raise PermissionError("WebDAV access denied")
+        if status != 200:
+            raise OSError(f"WebDAV GET failed with HTTP {status}")
+        return data
+
+    @contextlib.contextmanager
+    def open_archive(self, path: str, max_bytes: int) -> Iterator[zipfile.ZipFile]:
+        data = self._archive_cache.get(path)
+        if data is None:
+            data = self.read_bytes(path, max_bytes)
+            self._archive_cache[path] = data
+            if len(self._archive_cache) > _ARCHIVE_CACHE_SIZE:
+                self._archive_cache.popitem(last=False)
+        else:
+            self._archive_cache.move_to_end(path)
+        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+            yield zf
+
+    def commit_bytes(self, path: str, old: bytes, data: bytes, max_bytes: int) -> str:
+        if len(data) > max_bytes:
+            raise ValueError("编辑结果超出容量限制。")
+        if data == old:
+            raise ValueError("内容没有变化。")
+
+        base = self.dirname(path)
+        name = self.basename(path)
+        suffix = _backup_suffix()
+        backup_url = self.join(base, f".{name}.{suffix}.bak")
+        temp_url = self.join(base, f".moyu-{suffix}.tmp")
+        created = False
+        try:
+            st, _ = self._request(
+                "PUT",
+                temp_url,
+                body=data,
+                extra_headers={"Content-Type": "application/octet-stream"},
+            )
+            if st not in (200, 201, 204):
+                raise ValueError("WebDAV 写入临时文件失败。")
+            created = True
+            if self.read_bytes(temp_url, max_bytes) != data:
+                raise ValueError("临时文件校验失败。")
+            st, _ = self._request(
+                "PUT",
+                backup_url,
+                body=old,
+                extra_headers={"Content-Type": "application/octet-stream"},
+            )
+            if st not in (200, 201, 204):
+                raise ValueError("WebDAV 创建备份失败。")
+            if self.read_bytes(backup_url, max_bytes) != old:
+                raise ValueError("备份校验失败。")
+            if self.read_bytes(path, max_bytes) != old:
+                raise ValueError("原件已经改变，请重新打开。")
+            dest_header = self._encode_url_path(path)
+            dest_full = self._build_url(dest_header)
+            st, _ = self._request(
+                "MOVE",
+                temp_url,
+                extra_headers={"Destination": dest_full, "Overwrite": "T"},
+            )
+            if st not in (200, 201, 204):
+                raise ValueError("WebDAV 替换原件失败。")
+            created = False
+        finally:
+            if created:
+                try:
+                    self._request("DELETE", temp_url)
+                except Exception:
+                    pass
+        return f".{name}.{suffix}.bak"
+
+    @contextlib.contextmanager
+    def open_archive_handle(self, path: str, max_bytes: int) -> Iterator[ArchiveHandle]:
+        if path.lower().endswith(ZIP_EXTS):
+            data = self._archive_cache.get(path)
+            if data is None:
+                data = self.read_bytes(path, max_bytes)
+                self._archive_cache[path] = data
+                if len(self._archive_cache) > _ARCHIVE_CACHE_SIZE:
+                    self._archive_cache.popitem(last=False)
+            else:
+                self._archive_cache.move_to_end(path)
+            handle = open_bytes_zip(data)
+            try:
+                yield handle
+            finally:
+                handle.close()
+            return
+
+        spooled = self._spool_cache.get(path)
+        if spooled is None or not spooled.exists():
+            data = self.read_bytes(path, max_bytes)
+            suffix = posixpath.splitext(path)[1].lower() or ".bin"
+            fd, tmp_name = tempfile.mkstemp(prefix="moyu-dav-", suffix=suffix)
+            os.close(fd)
+            spooled = Path(tmp_name)
+            spooled.write_bytes(data)
+            self._spool_cache[path] = spooled
+            if len(self._spool_cache) > 2:
+                _, old_path = self._spool_cache.popitem(last=False)
+                old_path.unlink(missing_ok=True)
+        else:
+            self._spool_cache.move_to_end(path)
+        handle = open_path_archive(spooled)
+        try:
+            yield handle
+        finally:
+            handle.close()
+
+    def write_new_file(self, path: str, data: bytes, max_bytes: int) -> None:
+        if len(data) > max_bytes:
+            raise ValueError(f"上传文件超过 {max_bytes // (1024 * 1024)} MiB。")
+        st_check, _ = self._request("HEAD", path)
+        if st_check == 200:
+            raise FileExistsError("同名文件已存在。")
+        st, _ = self._request(
+            "PUT",
+            path,
+            body=data,
+            extra_headers={"Content-Type": "application/octet-stream"},
+        )
+        if st not in (200, 201, 204):
+            raise ValueError(f"WebDAV 上传失败（HTTP {st}）。")
+
+    def delete_file(self, path: str) -> None:
+        st, _ = self._request("DELETE", path)
+        if st not in (200, 202, 204, 404):
+            raise OSError(f"WebDAV DELETE failed with HTTP {st}")
+
+    def close(self) -> None:
+        self._archive_cache.clear()
+        for spooled in self._spool_cache.values():
+            spooled.unlink(missing_ok=True)
+        self._spool_cache.clear()
+        self._headers.clear()
+
+
+def create_backend(
+    path: str,
+    user: str,
+    password: str,
+    config: Config,
+    protocol: str | None = None,
+) -> StorageBackend:
+    """Validate parameters and instantiate the matching StorageBackend."""
+    proto = detect_protocol(path, protocol)
+    if proto == "local":
+        resolved = validate_local_path(path, config)
+        return LocalBackend(resolved)
+    if proto == "webdav":
+        url = validate_webdav_url(path, config)
+        return WebDAVBackend(
+            url, user, password, verify_tls=config.webdav_verify_tls
+        )
+    if not user or not password:
+        raise ValueError("请输入 SMB 账号和密码。")
+    smb_path = validate_smb_path(path, config)
+    return SMBBackend(smb_path, user, password)

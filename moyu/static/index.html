@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#ff673f">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <title>墨屿 · 私人书房</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <b>
+      <svg viewBox="0 0 40 40" width="38" aria-hidden="true">
+        <rect width="40" height="40" rx="10" fill="#ff673f"/>
+        <path fill="#fff9ee" d="M7 9l11 3v20L7 29zm14 3 12-3v9l-12 3zm0 12 12-3v8l-12 3z"/>
+      </svg>墨屿</b>
+    <small>私人书房</small>
+    <span id="state">未登录</span>
+    <button id="theme">☾ 夜间</button>
+    <button hidden id="disconnect">断开连接</button>
+    <button id="profile" hidden>账号</button>
+  </header>
+
+  <main id="welcome">
+    <section id="art">
+      <svg viewBox="0 0 440 550" preserveAspectRatio="xMidYMid slice" role="img" aria-label="落日、海浪和山崖上的灯塔">
+        <defs>
+          <pattern id="dots" width="4" height="4" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".8" fill="#1c2427"/></pattern>
+          <pattern id="lines" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(30)"><path stroke="#242627" stroke-width="2" d="M1 0V6"/></pattern>
+          <g id="bird"><path d="M0 2Q10 -2 15 6Q22 -2 32 0Q23 2 15 11Q10 5 0 2Z"/></g>
+        </defs>
+        <rect width="440" height="550" fill="#f6f1e5"/>
+        <path fill="url(#dots)" opacity=".28" d="M0 0H440V100L390 86 320 94 298 64 228 75 171 58 130 81 50 63 0 86Z"/>
+        <circle cx="162" cy="244" r="120" fill="#ff6037"/>
+        <path fill="#f6f1e5" d="M0 209H149L67 212 39 219 191 221 0 225ZM439 168H197L345 172 323 178 258 180 440 185Z"/>
+        <g fill="#202626">
+          <use href="#bird" x="48" y="143"/>
+          <use href="#bird" transform="translate(96 133) scale(.7)"/>
+          <use href="#bird" transform="translate(175 80) scale(.58)"/>
+          <use href="#bird" transform="translate(205 99) scale(.85)"/>
+        </g>
+        <path fill="#f6f1e5" d="M0 315L45 281 61 288 119 246 181 293 207 283 268 326H0Z"/>
+        <path fill="url(#lines)" d="M0 315L45 281 31 305 119 246 88 293 136 271 181 293 207 283 268 326H0Z"/>
+        <path fill="#202626" d="M0 317L44 302 86 308 128 291 185 316 260 324H0Z"/>
+        <g stroke="#202626" stroke-width="3" fill="#f8f2e4">
+          <path d="M304 251L313 140H339L350 251Z"/>
+          <path fill="#202626" d="M309 211L312 179H343L346 211ZM305 140H348V149H305ZM309 109L326 94 343 109ZM326 95V79"/>
+          <path d="M313 110H339V135H313ZM300 135V124H352V135Z" fill="none"/>
+          <path d="M318 117V131M333 117V131M328 158V169M326 223V235M349 220H389V249H349Z"/>
+          <path fill="#202626" d="M345 220L366 207H385L398 220Z"/>
+        </g>
+        <path fill="#202626" d="M440 206L411 221 388 241 349 239 300 230 272 252 245 260 236 290 206 305 192 329 133 347 440 379Z"/>
+        <path fill="#f7f0df" d="M302 238L278 260 263 291 268 267 247 279 277 250ZM380 248L352 264 344 294 339 275 315 290 346 257ZM251 292L230 318 202 325Z"/>
+        <path fill="#202626" d="M0 331L103 330 12 337 176 336 64 344 0 342ZM0 352L231 348 440 333V550H0Z"/>
+        <g fill="#f6f1e5">
+          <path d="M0 375L170 358 115 374 270 361 211 375 403 357 253 384 155 381 81 394 111 379 0 398ZM0 415L75 399 50 415 196 394 94 421 135 419 0 446ZM440 378L318 403 350 386 189 424 264 419 152 450 307 417 295 431 440 393ZM440 426L343 448 385 431 194 483 266 476 109 526 345 462 317 485 440 449ZM0 480L133 443 57 480 173 455 0 523ZM440 491L284 539 355 526 277 550H317L440 505Z"/>
+        </g>
+      </svg>
+      <div>MOYU &nbsp; / &nbsp; 01</div>
+    </section>
+
+    <form id="gate">
+      <div class="kicker">MOYU &nbsp; / &nbsp; 01</div>
+      <h1>登录墨屿</h1>
+      <p>验证访问密码后，连接你的书库。</p>
+      <label>站点账号<input required id="site" autocomplete="username" placeholder="输入管理员或普通账号" maxlength="40"></label>
+      <label>访问密码<span class="pass"><input required id="secret" type="password" autocomplete="current-password" maxlength="256" placeholder="输入站点密码"><button type="button" id="reveal">显示</button></span></label>
+      <label class="check"><input type="checkbox" id="keep">在此设备保持登录 30 天</label>
+      <div class="warn" role="alert" id="err"></div>
+      <button class="primary" id="enter">登录 <span>→</span></button>
+      <small>公用设备请勿勾选保持登录</small>
+    </form>
+
+    <form id="login" hidden>
+      <div class="kicker" id="protoKicker">NAS &nbsp; / &nbsp; SMB</div>
+      <h1>连接书库</h1>
+      <p id="protoHint">连接 SMB 共享、本地目录或 WebDAV，阅读漫画（含 ZIP/CBZ）和文档。</p>
+      <div id="protoTabs" role="tablist" aria-label="存储协议">
+        <button type="button" data-proto="smb" class="selected">SMB 共享</button>
+        <button type="button" data-proto="local">本地目录</button>
+        <button type="button" data-proto="webdav">WebDAV</button>
+      </div>
+      <div id="savedBox" hidden>
+        <select id="saved" aria-label="历史连接"></select>
+        <button id="forget" type="button">删除记录</button>
+      </div>
+      <div id="localRoots" hidden></div>
+      <label id="pathLabel">共享路径<input id="path" required spellcheck="false" placeholder="\\192.168.1.100\漫画\EHViewer"></label>
+      <label id="userLabel">用户名<input id="user" autocomplete="username" placeholder="输入账号"></label>
+      <label id="pwLabel">密码<span class="pass"><input id="pw" type="password" autocomplete="current-password" placeholder="输入账号密码"><button type="button" id="eye">显示</button></span></label>
+      <div class="checks">
+        <label class="check"><input type="checkbox" id="remember" checked>记住连接</label>
+        <label class="check" id="savepwLabel"><input type="checkbox" id="savepw">记住密码</label>
+      </div>
+      <div id="msg" role="alert"></div>
+      <button class="primary" id="submit">连接并打开书架 <span>→</span></button>
+      <small>远程密码按账号加密保存，可随时删除记录</small>
+    </form>
+  </main>
+
+  <section id="library" hidden>
+    <div id="browse">
+      <aside id="rail">
+        <div class="railTitle">我的书房</div>
+        <div id="sections">
+          <button data-section="0">漫画</button>
+          <button data-section="1">PDF</button>
+          <button data-section="2">Word</button>
+          <button data-section="3">TXT / MD</button>
+          <button data-section="4">EPUB</button>
+        </div>
+        <div id="shelfArea">
+          <div class="railTitle">我的书架<button id="newShelf" aria-label="新建书架">＋ 新建</button></div>
+          <div id="shelfList"></div>
+        </div>
+      </aside>
+      <div class="mainList">
+        <div class="heading">
+          <h1 id="sectionName">漫画</h1>
+          <span id="quantity"></span>
+          <button id="uploadBtn" hidden>↑ 上传</button>
+          <input type="file" id="uploadInput" hidden>
+          <button id="batchToggle">批量整理</button>
+          <button id="manageShelf" hidden>管理书架</button>
+          <button id="refresh">↻ 刷新</button>
+        </div>
+        <div id="continueBar" hidden>
+          <div class="railTitle">继续阅读</div>
+          <div id="continueList"></div>
+        </div>
+        <div id="batchBar" hidden>
+          <span id="batchCount">已选 0 本</span>
+          <button type="button" id="batchAll">全选</button>
+          <button type="button" id="batchClear">取消</button>
+          <button type="button" id="batchShelf">移入书架</button>
+          <button type="button" id="batchTags">追加标签</button>
+          <button type="button" id="batchFav">收藏</button>
+          <button type="button" id="batchAutoMeta">自动识别</button>
+        </div>
+        <div class="controls">
+          <input type="search" id="search" placeholder="搜索标题、作者、语言、编号或标签" aria-label="搜索">
+          <select id="langFilter" aria-label="语言筛选"><option value="">全部语言</option></select>
+          <select id="tagFilter" aria-label="标签筛选"><option value="">筛选标签</option></select>
+          <select id="sort" aria-label="排序">
+            <option>按名称</option>
+            <option>最近阅读</option>
+            <option>按页数</option>
+          </select>
+        </div>
+        <p id="count"></p>
+        <div id="grid"></div>
+        <button id="more" hidden>加载更多</button>
+      </div>
+    </div>
+
+    <section id="details" hidden>
+      <div class="heading">
+        <button id="toList">‹ 返回列表</button>
+        <button id="organize">编辑资料与书架</button>
+      </div>
+      <div class="synopsis">
+        <button class="jacket" id="bigCover" aria-label="开始阅读"><img id="detailCover" alt="漫画封面"></button>
+        <div>
+          <h1 id="detailTitle"></h1>
+          <p id="byline"></p>
+          <div id="detailTags" class="badges"></div>
+          <p id="intro"></p>
+          <div class="detailActions">
+            <button class="primary" id="resumeBook">开始阅读</button>
+            <button type="button" id="favDetailBtn" class="favBtn" aria-label="收藏">☆ 收藏</button>
+          </div>
+        </div>
+      </div>
+      <div class="heading">
+        <h2>页面预览</h2>
+        <button id="expand">全屏预览 ⛶</button>
+      </div>
+      <div id="strip" class="mosaic"></div>
+    </section>
+  </section>
+
+  <dialog id="gallery">
+    <div class="bar">
+      <strong id="galleryTitle"></strong>
+      <button id="shrink">退出全屏</button>
+    </div>
+    <div id="galleryGrid" class="mosaic"></div>
+  </dialog>
+
+  <dialog id="editMeta">
+    <form id="metadata">
+      <div class="bar">
+        <h2>漫画资料</h2>
+        <button type="button" id="autoDetectMeta">自动识别名称/语言</button>
+      </div>
+      <label>漫画名称<input id="comicTitle" maxlength="200" placeholder="留空则使用自动识别的标题"></label>
+      <label>作者<input id="author" maxlength="100" placeholder="填写作者或社团名"></label>
+      <label>语言<input id="comicLang" maxlength="32" list="langPresets" placeholder="例如 中文 / 日本語 / English"><datalist id="langPresets"><option value="中文"><option value="日本語"><option value="English"><option value="한국어"></datalist></label>
+      <label>简介<textarea id="summary" rows="3" maxlength="1200" placeholder="补充这本漫画的介绍"></textarea></label>
+      <label>标签<input id="labels" placeholder="使用逗号分隔，例如 日常，短篇"></label>
+      <label>放入书架<select id="destination"></select></label>
+      <input id="inlineShelf" placeholder="输入新书架名" maxlength="32" hidden>
+      <p class="warn" id="metaError"></p>
+      <div class="bar">
+        <button type="button" id="cancelMeta">取消</button>
+        <button class="primary">保存资料</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="shelfDialog">
+    <form id="shelfForm">
+      <h2 id="shelfHeading">新建书架</h2>
+      <input id="shelfName" required maxlength="32" placeholder="为书架起个名字">
+      <p class="warn" id="shelfError"></p>
+      <div class="bar">
+        <button type="button" id="cancelShelf">取消</button>
+        <button type="button" id="deleteShelf">删除书架</button>
+        <button class="primary">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <section id="reader" hidden>
+    <nav>
+      <button id="back">‹ 书架</button>
+      <strong id="title"></strong>
+      <button id="bookmarkBtn" title="添加或取消当前页书签">☆ 书签</button>
+      <button id="bookmarkListBtn" title="查看本书书签">清单</button>
+      <button id="translateBtn" title="翻译当前页面">翻译</button>
+      <button id="toggleTrans" hidden>原图</button>
+      <button id="retranslateBtn" hidden title="忽略缓存重新翻译">重译</button>
+      <button id="displayBtn" title="亮度、暖色、缩放、自动翻页与预翻译">显示</button>
+      <button id="webtoon">条漫</button>
+      <button id="fit">适宽</button>
+      <button id="spread">双页</button>
+      <button id="offset" hidden title="首页单独显示（封面居中）">首单</button>
+      <button id="rtl">右翻左</button>
+      <button id="full">全屏</button>
+    </nav>
+    <div id="readerPanel" hidden>
+      <label>亮度 <input type="range" id="brRange" min="40" max="120" value="100"></label>
+      <label>暖色护眼 <input type="range" id="warmRange" min="0" max="60" value="0"></label>
+      <label>缩放 <input type="range" id="zoomRange" min="50" max="200" value="100"></label>
+      <label>自动翻页
+        <select id="autoTurn">
+          <option value="0">关闭</option>
+          <option value="3">3 秒</option>
+          <option value="5">5 秒</option>
+          <option value="8">8 秒</option>
+          <option value="12">12 秒</option>
+        </select>
+      </label>
+      <button type="button" id="pretranslateBtn">预翻译后 3 页</button>
+      <button type="button" id="resetDisplay">恢复默认</button>
+    </div>
+    <div id="stage"><div id="pages"></div></div>
+    <nav>
+      <button id="prev">上一页</button>
+      <input type="range" id="range" min="1">
+      <output id="num"></output>
+      <button id="next">下一页</button>
+    </nav>
+  </section>
+
+  <dialog id="bookmarksDialog">
+    <div class="bar">
+      <h2>页内书签</h2>
+      <button type="button" id="closeBookmarks">关闭</button>
+    </div>
+    <div id="bookmarksList"></div>
+  </dialog>
+
+  <dialog id="backupsDialog">
+    <div class="bar">
+      <h2>历史备份</h2>
+      <button type="button" id="closeBackups">关闭</button>
+    </div>
+    <p class="warn" id="backupNotice"></p>
+    <div id="backupsList"></div>
+  </dialog>
+
+  <dialog id="settings">
+    <div class="bar">
+      <h2 id="who"></h2>
+      <button id="dismiss">关闭</button>
+    </div>
+    <form id="change">
+      <h3>修改访问密码</h3>
+      <input id="old" type="password" autocomplete="current-password" required placeholder="当前访问密码">
+      <input id="fresh" type="password" autocomplete="new-password" minlength="10" required placeholder="新密码，至少 10 个字符">
+      <button>保存新密码</button>
+    </form>
+
+    <section id="dataBackupArea">
+      <h3>个人数据备份</h3>
+      <div class="bar formActions">
+        <button type="button" id="exportProfile">导出 JSON</button>
+        <button type="button" id="importProfile">导入 JSON</button>
+        <input type="file" id="importInput" accept=".json,application/json" hidden>
+      </div>
+    </section>
+
+    <section id="sessionsArea">
+      <h3>在线会话</h3>
+      <div id="sessionsList"></div>
+    </section>
+
+    <section id="adminarea" hidden>
+      <h3>用户管理</h3>
+      <div id="people"></div>
+      <form id="newuser">
+        <input id="nickname" required placeholder="新账号" autocomplete="off" maxlength="40">
+        <input type="password" id="initial" autocomplete="new-password" required minlength="10" placeholder="初始密码，至少 10 个字符">
+        <label class="check" id="allowWrap"><input type="checkbox" id="allow">允许编辑并同步文件</label>
+        <div class="bar formActions">
+          <button type="button" id="cancelReset" hidden>取消重置</button>
+          <button id="userSubmit">创建普通账号</button>
+        </div>
+      </form>
+
+      <h3>漫画内嵌翻译设置</h3>
+      <form id="translateForm">
+        <label>翻译引擎
+          <select id="trEngine">
+            <option value="ocr_mt">本地 OCR + 机翻 API（推荐，无风控）</option>
+            <option value="manga_translator">manga-image-translator 服务（原位嵌字）</option>
+            <option value="vision_llm">视觉大模型 Vision LLM（备选）</option>
+          </select>
+        </label>
+
+        <div id="trOcrMtFields">
+          <label>OCR 语言包
+            <select id="trOcrLang">
+              <option value="jpn+jpn_vert+eng">日文（横+竖排）+ 英文</option>
+              <option value="jpn_vert+jpn">日文（竖排优先）</option>
+              <option value="kor+eng">韩文 + 英文</option>
+              <option value="eng">英文</option>
+              <option value="chi_sim+chi_tra+eng">中文（简+繁）+ 英文</option>
+            </select>
+          </label>
+          <label>机翻提供方
+            <select id="trMtProvider">
+              <option value="deeplx">DeepLX（自建）</option>
+              <option value="deepl">DeepL 官方 API</option>
+              <option value="libretranslate">LibreTranslate（完全本地离线）</option>
+              <option value="baidu">百度翻译 API</option>
+              <option value="google">Google 机翻（免 Key）</option>
+              <option value="openai_text">本地纯文本 LLM（SakuraLLM / Ollama）</option>
+            </select>
+          </label>
+          <label>机翻 API 地址<input id="trMtBase" type="url" placeholder="例如 http://192.168.1.100:1188/translate" maxlength="300"></label>
+          <label id="trMtAppWrap" hidden>百度 App ID<input id="trMtAppId" placeholder="填写百度翻译 App ID" maxlength="128"></label>
+          <label id="trMtKeyWrap">机翻 API Key<input id="trMtKey" type="password" autocomplete="off" placeholder="留空则保持已有密钥（无密钥可不填）" maxlength="512"></label>
+        </div>
+
+        <div id="trMangaFields" hidden>
+          <label>manga-image-translator HTTP 地址<input id="trMangaBase" type="url" placeholder="例如 http://192.168.1.100:5003" maxlength="300"></label>
+        </div>
+
+        <div id="trLlmFields" hidden>
+          <small id="trLlmHint">提示：视觉大模型可能因审查策略拒答或延迟较高，仅推荐作为备选。</small>
+          <label>OpenAI 兼容 API 地址<input id="trBase" type="url" placeholder="https://api.openai.com/v1" maxlength="300"></label>
+          <label>API Key<input id="trKey" type="password" autocomplete="off" placeholder="留空则保持已有密钥" maxlength="512"></label>
+          <label>模型名称<input id="trModel" placeholder="gpt-4o-mini / sakura-14b-qwen2.5" maxlength="100"></label>
+        </div>
+
+        <label>目标语言<input id="trLang" placeholder="简体中文" maxlength="32"></label>
+        <div class="bar formActions">
+          <button type="button" id="clearTrMtKey" hidden>清除机翻 Key</button>
+          <button type="button" id="clearTrKey" hidden>清除 LLM Key</button>
+          <button>保存翻译设置</button>
+        </div>
+        <small id="trState"></small>
+      </form>
+
+      <h3>安全审计日志</h3>
+      <div id="auditList"></div>
+    </section>
+
+    <p class="warn" id="notice"></p>
+    <button id="signout" class="primary">退出站点账号</button>
+  </dialog>
+
+  <dialog id="document">
+    <div class="bar">
+      <button id="closeDoc">‹ 返回</button>
+      <strong id="docName"></strong>
+      <button id="mdMode" hidden>源码</button>
+      <button id="docDownload" hidden>下载</button>
+      <button id="docBackups" hidden>历史备份</button>
+      <button id="wordMode" hidden>原版式</button>
+      <button id="edit" hidden>编辑</button>
+      <button id="sync" hidden>保存到存储</button>
+    </div>
+    <div id="pdfTools" class="bar" hidden>
+      <select id="pdfToc" aria-label="PDF 目录" hidden></select>
+      <input type="search" id="pdfSearch" placeholder="搜索 PDF 内容…" aria-label="搜索 PDF">
+      <button type="button" id="pdfSearchBtn">搜索</button>
+    </div>
+    <div id="pdfHits" hidden></div>
+    <div id="epubBar" class="bar" hidden>
+      <button type="button" id="prevChapter">上一章</button>
+      <select id="epubChapter" aria-label="章节目录"></select>
+      <button type="button" id="nextChapter">下一章</button>
+    </div>
+    <div id="docArea">
+      <div id="paper">
+        <img id="preview" alt="正在读取页面…" hidden>
+        <div id="annotations"></div>
+        <div id="bodyText"></div>
+      </div>
+    </div>
+    <div id="docFoot">
+      <div id="typeTools" role="group" aria-label="文本字号" hidden>
+        <button id="smaller" aria-label="减小字号">A−</button>
+        <input id="fontScale" type="range" aria-label="字号" min="12" max="40" step="1">
+        <button id="larger" aria-label="增大字号">A＋</button>
+        <output id="fontValue" for="fontScale"></output>
+        <button id="autoSize" aria-pressed="true" title="根据屏幕宽度自动设置字号">自适应</button>
+      </div>
+      <div id="paging" hidden>
+        <button id="earlier">上一页</button>
+        <output id="current"></output>
+        <button id="later">下一页</button>
+      </div>
+      <div id="docStatus" role="status"></div>
+    </div>
+  </dialog>
+
+  <script src="/app.js"></script>
+</body>
+</html>

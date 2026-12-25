@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+
+# Testing & linting
+.pytest_cache/
+.ruff_cache/
+.coverage
+
+# Runtime state & secrets
+.env
+state/
+data/
+library/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.pem
+bootstrap
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

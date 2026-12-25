@@ -1,0 +1,30 @@
+[Unit]
+Description=Moyu NAS Reader
+After=network-online.target moyu-office.service
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/moyu
+User=moyureader
+Group=moyureader
+EnvironmentFile=/etc/moyu/moyu.env
+ExecStart=/opt/moyu/.venv/bin/python -B -m moyu.entrypoint server
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+StateDirectory=moyu
+StateDirectoryMode=0700
+UMask=0077
+Environment=HOME=/tmp
+Environment=PYTHONUNBUFFERED=1
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=/opt/moyu
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=1400M
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

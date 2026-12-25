@@ -1,0 +1,512 @@
+"""aiohttp web application factory, security middleware, and server runner."""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import logging
+import ssl
+import time
+import urllib.parse
+from pathlib import Path
+from typing import AsyncIterator
+
+from aiohttp import web
+
+from moyu.accounts import AccountService, fail
+from moyu.archives import ALL_ARCHIVE_EXTS
+from moyu.config import Config, is_ip_allowed, is_loopback, normalize_ip
+from moyu.db import Database
+from moyu.documents import DocumentService
+from moyu.library import DOC_EXTS, Library, configure_smb
+from moyu.shelves import ShelfService
+from moyu.storage import create_backend, detect_protocol
+from moyu.translate import TranslationService
+
+ALLOWED_UPLOAD_EXTS = frozenset(DOC_EXTS + ALL_ARCHIVE_EXTS)
+
+logger = logging.getLogger("moyu.server")
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+CONFIG_KEY = web.AppKey("config", Config)
+DB_KEY = web.AppKey("db", Database)
+ACCOUNTS_KEY = web.AppKey("accounts", AccountService)
+SHELVES_KEY = web.AppKey("shelves", ShelfService)
+DOCUMENTS_KEY = web.AppKey("documents", DocumentService)
+TRANSLATOR_KEY = web.AppKey("translator", TranslationService)
+
+PUBLIC_PATHS = frozenset(
+    {"/", "/app.js", "/style.css", "/signin", "/manifest.json", "/icon.svg", "/sw.js"}
+)
+NO_LIB_PATHS = frozenset(
+    {
+        "/me",
+        "/connect",
+        "/logout",
+        "/exit",
+        "/admin",
+        "/password",
+        "/forget",
+        "/translate/config",
+        "/sessions",
+        "/audit",
+        "/profile/export",
+        "/profile/import",
+    }
+)
+
+CSP = (
+    "default-src 'self'; "
+    "img-src 'self' data:; "
+    "style-src 'self' 'unsafe-inline'; "
+    "worker-src 'self'; "
+    "frame-ancestors 'none'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'"
+)
+
+
+def _extract_client_ip(request: web.Request, config: Config):
+    if config.trust_proxy:
+        forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        if forwarded:
+            return normalize_ip(forwarded)
+    return normalize_ip(request.remote or "")
+
+
+def _expected_scheme(request: web.Request, config: Config) -> str:
+    if config.trust_proxy:
+        proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+        if proto in ("http", "https"):
+            return proto
+    return "https" if config.tls_enabled else "http"
+
+
+def _is_host_allowed(host: str, config: Config) -> bool:
+    if not host or any(ch in host for ch in " \t\r\n/@"):
+        return False
+    if not config.allowed_hosts:
+        return True
+    if host in config.allowed_hosts:
+        return True
+    hostname = host.rsplit(":", 1)[0] if ":" in host and not host.startswith("[") else host
+    return hostname in config.allowed_hosts
+
+
+def create_app(config: Config | None = None) -> web.Application:
+    """Create and configure the Moyu aiohttp web application."""
+    cfg = config or Config.from_env()
+    db = Database(cfg.state_dir)
+    accounts = AccountService(db, cfg)
+    shelves = ShelfService(db)
+    documents = DocumentService(accounts, cfg)
+    translator = TranslationService(db, cfg)
+
+    attempts: dict[str, list[float]] = collections.defaultdict(list)
+    image_limits = asyncio.Semaphore(6)
+
+    @web.middleware
+    async def guard(request: web.Request, handler):
+        try:
+            client_ip = _extract_client_ip(request, cfg)
+        except ValueError:
+            raise web.HTTPForbidden()
+
+        if request.path == "/health" and request.method == "GET":
+            if is_loopback(client_ip) or is_ip_allowed(client_ip, cfg.allowed_client_nets):
+                return await handler(request)
+            raise web.HTTPForbidden()
+
+        if not is_ip_allowed(client_ip, cfg.allowed_client_nets):
+            raise web.HTTPForbidden()
+        if not _is_host_allowed(request.host, cfg):
+            raise web.HTTPForbidden()
+
+        request["client_ip"] = str(client_ip)
+
+        if request.method == "POST":
+            scheme = _expected_scheme(request, cfg)
+            expected_origin = f"{scheme}://{request.host}"
+            if (
+                request.headers.get("Origin") != expected_origin
+                or request.headers.get("X-Moyu") != "1"
+            ):
+                raise web.HTTPForbidden()
+
+        if request.path not in PUBLIC_PATHS:
+            if not accounts.authenticate(request):
+                return fail("请先验证访问密码。", 401)
+            if request.path not in NO_LIB_PATHS:
+                lib = request["a"].get("lib")
+                if not lib:
+                    return fail("请先连接书库。", 428)
+                lib.last = time.monotonic()
+                request["lib"] = lib
+
+        response = await handler(request)
+        response.headers.update(
+            {
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "X-Frame-Options": "DENY",
+                "Content-Security-Policy": CSP,
+                "Referrer-Policy": "no-referrer",
+            }
+        )
+        return response
+
+    async def health(_request: web.Request) -> web.Response:
+        return web.json_response({"status": "ok"})
+
+    async def handle_static(request: web.Request) -> web.FileResponse:
+        name = request.path[1:] or "index.html"
+        return web.FileResponse(STATIC_DIR / name)
+
+    async def handle_connect(request: web.Request) -> web.Response:
+        now = time.monotonic()
+        client_ip = request.get("client_ip", request.remote or "unknown")
+        recent = [t for t in attempts[client_ip] if now - t < 60]
+        attempts[client_ip] = recent
+        active_libs = sum(1 for a in accounts.logins.values() if a.get("lib"))
+        if len(recent) >= 6 or active_libs >= cfg.max_connections:
+            return fail("连接次数过多，请稍后再试。", 429)
+
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("请求体必须是有效的 JSON 对象。")
+            raw_path = str(payload.get("path", "")).strip()
+            raw_proto = payload.get("protocol")
+            proto = detect_protocol(raw_path, str(raw_proto) if raw_proto else None)
+            user = str(payload.get("user", "")).strip()
+            pw = payload.get("pw", "")
+            if not isinstance(pw, str):
+                raise ValueError("无效的密码格式。")
+
+            # Look up saved password for SMB / WebDAV when omitted
+            if proto in ("smb", "webdav") and not pw and user:
+                tmp_backend = create_backend(raw_path, user, pw or "placeholder", cfg, proto)
+                saved_pw = accounts.get_saved_password(
+                    request["a"], tmp_backend.root_path, user
+                )
+                tmp_backend.close()
+                pw = saved_pw or ""
+
+            backend = create_backend(raw_path, user, pw, cfg, proto)
+        except Exception as exc:
+            msg = str(exc).strip()
+            if msg:
+                return fail(msg)
+            return fail(
+                f"请填写有效的存储路径（SMB 需在 {cfg.nas_network_hint()} 网段）。"
+            )
+
+        recent.append(now)
+        lib = Library(
+            backend,
+            max_image_bytes=cfg.max_image_bytes,
+            max_archive_bytes=cfg.max_archive_bytes,
+        )
+        try:
+            first = await asyncio.wait_for(asyncio.to_thread(lib.folder, lib.path), 20)
+        except Exception as exc:
+            asyncio.create_task(asyncio.to_thread(lib.disconnect))
+            err_name = type(exc).__name__.lower()
+            err_msg = str(exc).lower()
+            if "logon" in err_name or "auth" in err_name or "authentication" in err_msg:
+                return fail("登录失败，请检查账号和密码。")
+            if "denied" in err_name or "permission" in err_name or "denied" in err_msg:
+                return fail("该账号无权读取这个目录。")
+            return fail("连接失败，请检查路径、服务状态和账号权限。")
+
+        session = request["a"]
+        if session not in accounts.logins.values():
+            await asyncio.to_thread(lib.disconnect)
+            return fail("请重新登录。", 401)
+
+        await handle_logout(request)
+        session["lib"] = lib
+        if payload.get("history") or payload.get("save"):
+            save_pw = bool(payload.get("save")) and proto != "local" and bool(pw)
+            accounts.remember_connection(
+                session, backend.root_path, user, pw, save_pw
+            )
+        lib.task = asyncio.create_task(lib.scan(first))
+        return accounts.user_info_response(session)
+
+    async def handle_logout(request: web.Request) -> web.Response:
+        lib = request["a"].pop("lib", None)
+        if lib:
+            asyncio.create_task(asyncio.to_thread(lib.disconnect))
+        return accounts.user_info_response(request["a"])
+
+    async def handle_books(request: web.Request) -> web.Response:
+        lib: Library = request["lib"]
+        try:
+            start = max(0, int(request.query.get("start", "0")))
+        except ValueError:
+            return fail("无效的分页参数。", 400)
+        owner = request["u"]["name"]
+        batch = lib.items[start:]
+        parsed_slice = {
+            item[0]: lib.parsed[item[0]]
+            for item in batch
+            if item[2] and item[0] in lib.parsed
+        }
+        return web.json_response(
+            {
+                "items": batch,
+                "shelves": shelves.names(owner),
+                "meta": shelves.lookup(owner, batch),
+                "parsed": parsed_slice,
+                "progress": shelves.get_progress(owner) if start == 0 else {},
+                "busy": lib.busy,
+                "errors": lib.errors,
+                "folder": lib.display_name,
+                "protocol": lib.protocol,
+                "translate_enabled": translator.get_effective_config().enabled,
+            }
+        )
+
+    async def handle_refresh(request: web.Request) -> web.Response:
+        lib: Library = request["lib"]
+        if not lib.busy:
+            lib.busy = True
+            try:
+                first = await asyncio.to_thread(lib.folder, lib.path)
+            except Exception:
+                lib.busy = False
+                return fail("无法读取目录，请重新连接书库。")
+            if hasattr(lib, "thumbs"):
+                lib.thumbs.clear()
+            lib.task = asyncio.create_task(lib.scan(first))
+        return web.json_response({})
+
+    async def handle_image(request: web.Request) -> web.Response:
+        lib: Library = request["lib"]
+        try:
+            book = lib.books[request.match_info["key"]]
+            index = int(request.match_info["n"])
+            async with image_limits:
+                try:
+                    resp = await asyncio.to_thread(lib.read_page_response, book, index)
+                except Exception:
+                    if index == 0:
+                        resp = await asyncio.to_thread(lib.read_page_response, book, 1)
+                    else:
+                        raise
+            if request.query.get("download") == "1" and index > 0:
+                fname = urllib.parse.quote(book.files[index - 1].split("/")[-1])
+                resp.headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{fname}"
+            return resp
+        except Exception:
+            return fail("图片读取失败", 404)
+
+    async def handle_download(request: web.Request) -> web.Response:
+        lib: Library = request["lib"]
+        kind = request.match_info["kind"]
+        key = request.match_info["key"]
+        try:
+            if kind == "doc":
+                target = lib.docs.get(key)
+                if not target:
+                    return fail("文档不存在。", 404)
+                max_bytes = cfg.max_doc_bytes
+            elif kind == "book":
+                book = lib.books.get(key)
+                if not book or book.kind != "archive":
+                    return fail("仅支持下载压缩包格式漫画。", 400)
+                target = book.path
+                max_bytes = cfg.max_archive_bytes
+            else:
+                return fail("不支持的下载类型。", 400)
+
+            data = await asyncio.to_thread(lib.backend.read_bytes, target, max_bytes)
+            filename = urllib.parse.quote(lib.backend.basename(target))
+            return web.Response(
+                body=data,
+                content_type="application/octet-stream",
+                headers={
+                    "Content-Disposition": f"attachment; filename*=UTF-8''{filename}"
+                },
+            )
+        except Exception:
+            return fail("文件下载失败。", 404)
+
+    async def handle_upload(request: web.Request) -> web.Response:
+        if not (request["u"]["admin"] or request["u"]["editor"]):
+            return fail("此账号没有上传权限。", 403)
+        lib: Library = request["lib"]
+        try:
+            reader = await request.multipart()
+            part = await reader.next()
+            if part is None or not part.filename:
+                return fail("请选择要上传的文件。", 400)
+            filename = part.filename.replace("\\", "/").split("/")[-1].strip()
+            if (
+                not filename
+                or filename.startswith(".")
+                or any(ch in filename for ch in ':*?"<>|\x00')
+                or "." not in filename
+            ):
+                return fail("无效的文件名。", 400)
+            ext = "." + filename.rsplit(".", 1)[1].lower()
+            if ext not in ALLOWED_UPLOAD_EXTS:
+                return fail("不支持的文件类型。", 400)
+
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = await part.read_chunk(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > cfg.max_upload_bytes:
+                    return fail(
+                        f"上传文件超过 {cfg.max_upload_bytes // (1024 * 1024)} MiB 上限。",
+                        413,
+                    )
+                chunks.append(chunk)
+            data = b"".join(chunks)
+            if not data:
+                return fail("不能上传空文件。", 400)
+
+            dest = lib.backend.join(lib.path, filename)
+            await asyncio.to_thread(
+                lib.backend.write_new_file, dest, data, cfg.max_upload_bytes
+            )
+            db.add_audit(
+                request["u"]["name"],
+                request.get("client_ip", ""),
+                "file_uploaded",
+                filename,
+            )
+            if not lib.busy:
+                lib.busy = True
+                try:
+                    first = await asyncio.to_thread(lib.folder, lib.path)
+                except Exception:
+                    lib.busy = False
+                else:
+                    lib.task = asyncio.create_task(lib.scan(first))
+            return web.json_response({"ok": True, "filename": filename, "size": total})
+        except FileExistsError:
+            return fail("同名文件已存在。", 409)
+        except ValueError as exc:
+            return fail(str(exc), 400)
+        except Exception as exc:
+            logger.warning("Upload failed: %s", type(exc).__name__)
+            return fail("上传失败，请检查存储写入权限。", 422)
+
+    async def reap_sessions(_app: web.Application) -> AsyncIterator[None]:
+        async def _loop() -> None:
+            while True:
+                await asyncio.sleep(60)
+                now = time.time()
+                mono = time.monotonic()
+                for token, session in list(accounts.logins.items()):
+                    if session["until"] < now:
+                        accounts.revoke_session(token)
+                    elif session.get("lib") and mono - session["lib"].last > cfg.idle_timeout_sec:
+                        await asyncio.to_thread(session.pop("lib").disconnect)
+                accounts.prune_rate_limits(now)
+                stale_ips = [
+                    ip for ip, stamps in attempts.items() if not any(mono - t < 60 for t in stamps)
+                ]
+                for ip in stale_ips:
+                    attempts.pop(ip, None)
+
+        job = asyncio.create_task(_loop())
+        try:
+            yield
+        finally:
+            job.cancel()
+            try:
+                await job
+            except asyncio.CancelledError:
+                pass
+            for token in list(accounts.logins):
+                session = accounts.logins.pop(token, None)
+                if session and session.get("lib"):
+                    await asyncio.to_thread(session["lib"].disconnect)
+            db.close()
+
+    max_req = max(12 * 1024 * 1024, cfg.max_upload_bytes + 2 * 1024 * 1024)
+    app = web.Application(middlewares=[guard], client_max_size=max_req)
+    app[CONFIG_KEY] = cfg
+    app[DB_KEY] = db
+    app[ACCOUNTS_KEY] = accounts
+    app[SHELVES_KEY] = shelves
+    app[DOCUMENTS_KEY] = documents
+    app[TRANSLATOR_KEY] = translator
+    app.cleanup_ctx.append(reap_sessions)
+
+    app.router.add_get("/health", health)
+    for path in ("/", "/style.css", "/app.js", "/manifest.json", "/icon.svg", "/sw.js"):
+        app.router.add_get(path, handle_static)
+
+    app.add_routes(
+        [
+            web.post("/connect", handle_connect),
+            web.post("/logout", handle_logout),
+            web.get("/books", handle_books),
+            web.post("/refresh", handle_refresh),
+            web.get(r"/image/{key}/{n:\d+}", handle_image),
+            web.post("/shelves", shelves.handle_update),
+            web.post("/progress", shelves.handle_progress),
+            web.get("/bookmarks/{key}", shelves.handle_bookmarks),
+            web.post("/bookmarks/{key}", shelves.handle_bookmarks),
+            web.get(r"/thumb/{key}/{page:\d+}", shelves.handle_thumb),
+            web.get("/translate/config", translator.handle_config),
+            web.post("/translate/config", translator.handle_config),
+            web.post(r"/translate/{key}/{page:\d+}", translator.handle_translate),
+            web.post(r"/translate/{key}/{page:\d+}/save", translator.handle_save_blocks),
+            web.get("/sessions", accounts.handle_sessions),
+            web.post("/sessions", accounts.handle_sessions),
+            web.get("/audit", accounts.handle_audit),
+            web.get("/profile/export", shelves.handle_export),
+            web.post("/profile/import", shelves.handle_import),
+            web.get("/download/{kind}/{key}", handle_download),
+            web.post("/upload", handle_upload),
+            web.post("/signin", accounts.handle_signin),
+            web.get("/me", accounts.handle_account),
+            web.get("/doc/{key}", documents.handle_document),
+            web.post("/doc/{key}", documents.handle_document),
+            web.get("/doc/{key}/asset", documents.handle_epub_asset),
+            web.get("/doc/{key}/search", documents.handle_pdf_search),
+            web.get("/doc/{key}/backups", documents.handle_backups),
+            web.post("/doc/{key}/backups", documents.handle_backups),
+            web.get(r"/doc/{key}/{page:\d+}", documents.handle_document),
+        ]
+    )
+    for endpoint in ("admin", "forget", "password", "exit"):
+        app.router.add_post(f"/{endpoint}", accounts.handle_account)
+
+    return app
+
+
+def run(config: Config | None = None) -> None:
+    """Configure logging, SMB, TLS, and run the aiohttp server."""
+    cfg = config or Config.from_env()
+    logging.basicConfig(
+        level=cfg.log_level,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    configure_smb()
+    app = create_app(cfg)
+
+    ssl_ctx: ssl.SSLContext | None = None
+    if cfg.tls_enabled:
+        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_ctx.load_cert_chain(str(cfg.cert_file), str(cfg.key_file))
+        logger.info("Starting Moyu server on https://%s:%s", cfg.host, cfg.port)
+    else:
+        logger.info("Starting Moyu server on http://%s:%s (TLS disabled)", cfg.host, cfg.port)
+
+    web.run_app(app, host=cfg.host, port=cfg.port, ssl_context=ssl_ctx, access_log=None)
+
+
+if __name__ == "__main__":
+    run()

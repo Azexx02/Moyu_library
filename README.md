@@ -1,0 +1,108 @@
+# 墨屿私人书房 · MoyuWeb
+
+局域网私人漫画与文档阅读器，支持 **SMB 共享**、**本地目录**（含 Docker 挂载卷）、**WebDAV** 三种存储方式；支持 **ZIP / CBZ / RAR / CBR / 7Z / CB7 漫画压缩包直读**、**`ComicInfo.xml` / `info.json` 元数据刮削**、**EPUB 电子书（含插图）**、**PDF 目录大纲与全文搜索**、**Markdown 渲染编辑**、**机翻/本地优先的多引擎漫画内嵌翻译**、**收藏/书签/批量整理**、**跨设备进度同步与个人数据导出/导入**、**在线会话管理与审计日志**、**授权文件上传与原件下载**、**`.bak` 备份可视化管理**及 **PWA 桌面安装**。
+
+Docker 镜像已内置 **LibreOffice**、**Tesseract OCR（含日文横/竖排、中/英/韩）**、**7zip / bsdtar**、中文字体与时区数据，**宿主机无需额外安装任何组件**。出于隐私考虑，切换书库仍保持显式断开重连。
+
+## 目录结构
+
+```text
+MoyuWeb/
+├── moyu/                        # Python 主包
+│   ├── __init__.py
+│   ├── config.py                # 环境变量配置与网段校验
+│   ├── db.py                    # SQLite 初始化、自动迁移、缓存与审计日志表
+│   ├── accounts.py              # 账号鉴权、在线会话管理、审计日志与 CLI 重置密码
+│   ├── storage.py               # 统一存储后端（SMB / 本地目录 / WebDAV）与备份/上传
+│   ├── archives.py              # 统一压缩包读取（ZIP/CBZ 原生 + RAR/CBR/7Z/CB7）
+│   ├── metadata.py              # 文件名解析、ComicInfo.xml / info.json 元数据刮削
+│   ├── library.py               # 目录与多格式压缩包扫描、侧车元数据刮削
+│   ├── shelves.py               # 书架、收藏、书签、批量整理、进度同步、导出/导入
+│   ├── documents.py             # TXT/MD/DOC/DOCX/PDF/EPUB 解析、插图、搜索、备份管理
+│   ├── translate.py             # 多引擎翻译（本地 OCR+机翻 / manga-image-translator / Vision LLM）
+│   ├── convert.py               # 独立 LibreOffice 转换服务（仅依赖标准库）
+│   ├── server.py                # aiohttp Web 应用工厂、上传下载与安全中间件
+│   ├── entrypoint.py            # 容器/CLI 启动入口（证书/管理员初始化、reset-password、健康检查）
+│   └── static/                  # 格式化后的前端静态资源与 PWA 清单
+├── deploy/systemd/              # Ubuntu 24.04 裸机 systemd 部署
+├── scripts/generate_checksums.py
+├── tests/                       # 单元测试与端到端测试
+├── wheels/                      # 离线安装用 Python 依赖包（Linux x86_64 cp312）
+├── Dockerfile                   # 默认 all-in-one 单容器
+├── docker-compose.yml           # 默认单容器一体化部署
+├── docker-compose.isolated.yml  # 可选双容器安全隔离部署
+├── .env.example                 # 环境变量模板
+├── pyproject.toml
+├── requirements.txt
+├── requirements-offline.txt
+└── SHA256SUMS
+```
+
+---
+
+## 一、Docker 单容器部署（默认推荐）
+
+```bash
+cp .env.example .env
+# 按需编辑 .env：设置 MOYU_ADMIN_PASSWORD、网段、时区 TZ、翻译引擎等
+docker compose up -d --build
+```
+
+启动后访问：`http://宿主机IP:8443`
+
+- **默认不启用内置 TLS / 自签名证书**：服务直接以 HTTP 提供，适合放在 Nginx/Caddy 等 HTTPS 反向代理之后。反向代理需设置 `MOYU_TRUST_PROXY=true`，并传递 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto`；登录、上传等 POST 请求依赖这些头完成同源校验。Nginx 还需将 `client_max_body_size` 调整到至少 `64m`。
+- **需要应用直接提供 HTTPS**：设置 `MOYU_TLS_ENABLED=true`，首次启动会自动生成自签名证书（可用 `MOYU_CERT_SANS` 添加局域网 IP 或域名）。默认的 HTTP 模式只建议在内网使用，或置于反向代理之后，不要把 8443 端口直接暴露到公网。
+- **本地目录即插即用**：将漫画/文档放入宿主机 `./library`，在网页选择「本地目录」填写 `/library` 即可免账号密码直接阅读与编辑。
+- **忘记管理员密码 / 命令行重置**：
+  ```bash
+  docker exec -it moyu-web python -m moyu.entrypoint reset-password admin
+  docker compose restart moyu
+  ```
+- **可选双容器安全隔离部署**（将 LibreOffice 放入完全断网容器 `network_mode: none`）：
+  ```bash
+  docker compose -f docker-compose.isolated.yml up -d --build
+  ```
+
+---
+
+## 二、漫画阅读与多引擎翻译
+
+- **翻页模式齐全**：默认保留**左右翻页**（支持 `右翻左` / `左翻右` 方向开关、点击左右半区、滑动、方向键、空格与滚轮），可按需开启 **`条漫`** 竖向连续滚动与 **`首单`**（双页首页居中对齐），自动预加载后 3 页。
+- **画面调节与自动翻页**：顶部「显示」面板支持 **亮度、暖色护眼、缩放、自动翻页** 及 **预翻译后 3 页**。
+- **多引擎内嵌翻译**（「管理 → 漫画内嵌翻译设置」）：
+  1. **本地 OCR + 机翻 API（默认推荐，无风控）**：内置 Tesseract OCR（日文横/竖排、中/英/韩），支持 **DeepLX / DeepL / LibreTranslate / 百度翻译 / Google 机翻（免 Key） / 本地纯文本 LLM（SakuraLLM / Ollama）**。
+  2. **`manga-image-translator` HTTP 服务**：原位去字嵌字，直接显示译图。
+  3. **视觉大模型 Vision LLM（备选）**：兼容任意 OpenAI Vision API。
+  - 支持 **点击任意译文气泡手动校对/删除** 并回写 SQLite 缓存。
+
+---
+
+## 三、主要功能一览
+
+- **多格式漫画与刮削**：支持文件夹及 `.zip` / `.cbz` / `.rar` / `.cbr` / `.7z` / `.cb7`；自动识别文件名及 `ComicInfo.xml` / `info.json`（标题、作者、简介、语言、标签）。
+- **书房整理**：「继续阅读」快捷栏、`★ 已收藏`、自定义书架与标签、语言筛选、`批量整理`（移入书架、追加标签、批量收藏、批量刮削/识别）。
+- **文档与电子书**：`PDF`（目录大纲跳转 + 全文搜索 + 批注查看）、`EPUB`（内嵌插图 + 章节目录 + 字号调节 + 进度同步）、`MD`（安全 DOM 渲染预览 / 源码切换 + 编辑）、`DOC` / `DOCX` / `TXT`；可编辑文档支持 **`.bak` 历史备份查看、恢复与删除**。
+- **上传与下载**：授权用户（编辑/管理员）可在书房直接上传漫画压缩包或文档（不覆盖同名文件），文档与压缩包支持下载原件。
+- **隐私、安全与跨端**：显式断开切换书库、跨设备 SQLite 阅读进度同步、个人数据 JSON 导出/导入、在线会话查看与踢出、管理员安全审计日志、PWA 手机桌面安装（Service Worker 不缓存私密数据）。
+
+---
+
+## 四、Ubuntu 24.04 裸机 systemd 部署
+
+```bash
+python3 deploy/systemd/install.py --check
+sudo apt update
+sudo apt install python3.12-venv libreoffice-writer fonts-noto-cjk 7zip libarchive-tools tesseract-ocr tesseract-ocr-jpn tesseract-ocr-jpn-vert tesseract-ocr-chi-sim tesseract-ocr-chi-tra tesseract-ocr-eng tesseract-ocr-kor
+sudo /usr/bin/python3 deploy/systemd/install.py 192.168.1.170
+```
+
+裸机安装默认同样监听 HTTP（`http://<IP>:8443`）。需要应用直接提供 HTTPS 时，在 `/etc/moyu/moyu.env` 中设置 `MOYU_TLS_ENABLED=true` 后重启服务（首次启动自动生成自签名证书），或置于反向代理之后。
+
+## 五、本地开发与测试
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python -m unittest discover -s tests -v
+```

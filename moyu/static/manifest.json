@@ -1,0 +1,19 @@
+{
+  "name": "墨屿 · 私人书房",
+  "short_name": "墨屿",
+  "description": "私人局域网漫画与文档阅读器",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f6f4ed",
+  "theme_color": "#ff673f",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

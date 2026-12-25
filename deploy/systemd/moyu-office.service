@@ -1,0 +1,23 @@
+[Unit]
+Description=Moyu isolated Word conversion
+
+[Service]
+DynamicUser=yes
+Group=moyureader
+RuntimeDirectory=moyu-office
+RuntimeDirectoryMode=0750
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/moyu-convert.py
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/var/lib/moyu
+NoNewPrivileges=yes
+MemoryMax=1G
+UMask=0077
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
