@@ -490,6 +490,23 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(guest_info["local_roots"], [])
         await self._api("/connect", {"protocol": "local", "path": str(self.local_root)}, 400)
 
+    async def test_short_non_empty_password_and_empty_rejected(self) -> None:
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        await self._api(
+            "/admin",
+            {"action": "create", "name": "shortu", "pw": "", "editor": False},
+            400,
+        )
+        await self._api(
+            "/admin",
+            {"action": "create", "name": "shortu", "pw": "123", "editor": False},
+        )
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "shortu", "pw": ""}, 400)
+        await self._api("/signin", {"name": "shortu", "pw": "123"})
+        await self._api("/password", {"old": "123", "pw": ""}, 400)
+        await self._api("/password", {"old": "123", "pw": "a"})
+
     async def test_default_user_local_roots_user_template(self) -> None:
         from moyu.storage import resolve_user_local_roots
 

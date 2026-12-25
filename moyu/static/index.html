@@ -69,7 +69,7 @@
       <h1>登录墨屿</h1>
       <p>验证访问密码后，连接你的书库。</p>
       <label>站点账号<input required id="site" autocomplete="username" placeholder="输入管理员或普通账号" maxlength="40"></label>
-      <label>访问密码<span class="pass"><input required id="secret" type="password" autocomplete="current-password" maxlength="256" placeholder="输入站点密码"><button type="button" id="reveal">显示</button></span></label>
+      <label>访问密码<span class="pass"><input required id="secret" type="password" autocomplete="current-password" placeholder="输入站点密码"><button type="button" id="reveal">显示</button></span></label>
       <label class="check"><input type="checkbox" id="keep">在此设备保持登录 30 天</label>
       <div class="warn" role="alert" id="err"></div>
       <button class="primary" id="enter">登录 <span>→</span></button>
@@ -298,7 +298,7 @@
     <form id="change">
       <h3>修改访问密码</h3>
       <input id="old" type="password" autocomplete="current-password" required placeholder="当前访问密码">
-      <input id="fresh" type="password" autocomplete="new-password" minlength="10" required placeholder="新密码，至少 10 个字符">
+      <input id="fresh" type="password" autocomplete="new-password" required placeholder="新密码">
       <button>保存新密码</button>
     </form>
 
@@ -321,7 +321,7 @@
       <div id="people"></div>
       <form id="newuser">
         <input id="nickname" required placeholder="新账号" autocomplete="off" maxlength="40">
-        <input type="password" id="initial" autocomplete="new-password" required minlength="10" placeholder="初始密码，至少 10 个字符">
+        <input type="password" id="initial" autocomplete="new-password" required placeholder="初始密码">
         <input id="userRoots" placeholder="可选：限定本地目录（留空按默认策略，默认禁止本地访问）" maxlength="500">
         <label class="check" id="allowWrap"><input type="checkbox" id="allow">允许编辑并同步文件</label>
         <div class="bar formActions">

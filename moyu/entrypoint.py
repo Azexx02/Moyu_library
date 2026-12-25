@@ -144,7 +144,7 @@ def _reset_password(config: Config, rest: list[str]) -> int:
         return 2
 
     if new_pw is None:
-        first = getpass.getpass(f"设置 {username} 的新密码（10 至 256 字符）: ")
+        first = getpass.getpass(f"设置 {username} 的新密码（不能为空）: ")
         second = getpass.getpass("请再次输入新密码: ")
         if first != second:
             print("两次输入的密码不一致。", file=sys.stderr)

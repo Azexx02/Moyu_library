@@ -85,9 +85,9 @@ def setup(ip_str: str) -> None:
     ):
         raise SystemExit("moyureader 用户或组已存在")
 
-    pw = getpass.getpass("设置站点 admin 密码（10 至 256 字符） ")
-    if not 10 <= len(pw) <= 256 or pw != pw.strip() or pw != getpass.getpass("请再次输入 "):
-        raise SystemExit("两次密码不一致或长度不符")
+    pw = getpass.getpass("设置站点 admin 密码（不能为空） ")
+    if not pw or pw != pw.strip() or pw != getpass.getpass("请再次输入 "):
+        raise SystemExit("两次密码不一致或密码为空")
 
     APP_DIR.mkdir(mode=0o755)
     run("/usr/bin/python3", "-m", "venv", APP_DIR / ".venv")

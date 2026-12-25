@@ -111,15 +111,13 @@ class AccountService:
 
         if not pw and bootstrap_file.exists():
             pw = bootstrap_file.read_text(encoding="utf-8").strip()
-            if not 10 <= len(pw) <= 256:
-                raise ValueError("bootstrap 密码长度需为 10 至 256 个字符。")
+            if not pw:
+                raise ValueError("bootstrap 密码不能为空。")
             self.create_user("admin", pw, admin=True, editor=True)
             bootstrap_file.unlink()
             return True
 
         if pw:
-            if not 10 <= len(pw) <= 256:
-                raise ValueError("MOYU_ADMIN_PASSWORD 长度需为 10 至 256 个字符。")
             self.create_user("admin", pw, admin=True, editor=True)
             return True
 
@@ -197,8 +195,8 @@ class AccountService:
         """Reset any user's password (including admin) from the CLI."""
         if not self.get_user(name):
             raise ValueError(f"用户不存在: {name}")
-        if not 10 <= len(new_password) <= 256:
-            raise ValueError("密码需为 10 至 256 个字符。")
+        if not new_password:
+            raise ValueError("密码不能为空。")
         salt = os.urandom(16)
         verifier, _ = derive_credentials(new_password, salt)
         with self.db.conn:
@@ -244,8 +242,8 @@ class AccountService:
         except ValueError as exc:
             return fail(str(exc), 400)
 
-        if len(pw) > 256:
-            return fail("密码过长。")
+        if not pw:
+            return fail("密码不能为空。")
 
         user = self.get_user(name)
         salt = user["salt"] if user else bytes(16)
@@ -324,8 +322,8 @@ class AccountService:
             new_pw = payload.get("pw")
             if not isinstance(old_pw, str) or not isinstance(new_pw, str):
                 return fail("请填写当前密码和新密码。", 400)
-            if not 10 <= len(new_pw) <= 256:
-                return fail("新密码需为 10 至 256 个字符。")
+            if not new_pw:
+                return fail("新密码不能为空。")
             user = self.get_user(owner)
             async with self.auth_limit:
                 old_verifier, _ = await asyncio.to_thread(
@@ -383,8 +381,8 @@ class AccountService:
 
             if action in ("create", "reset"):
                 pw = payload.get("pw")
-                if not isinstance(pw, str) or not 10 <= len(pw) <= 256:
-                    return fail("密码需为 10 至 256 个字符。")
+                if not isinstance(pw, str) or not pw:
+                    return fail("密码不能为空。")
             if action == "create":
                 if self.get_user(name):
                     return fail("账号已存在。")
