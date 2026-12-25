@@ -15,7 +15,13 @@ from aiohttp import web
 
 from moyu.accounts import AccountService, fail
 from moyu.archives import ALL_ARCHIVE_EXTS
-from moyu.config import Config, is_ip_allowed, is_loopback, normalize_ip
+from moyu.config import (
+    Config,
+    is_ip_allowed,
+    is_loopback,
+    is_private_or_loopback,
+    normalize_ip,
+)
 from moyu.db import Database
 from moyu.documents import DocumentService
 from moyu.libraries import LibrarySourceService, effective_user_local_roots
@@ -84,11 +90,27 @@ CSP = (
 )
 
 
+def _from_trusted_proxy(request: web.Request, config: Config) -> bool:
+    if not config.trust_proxy:
+        return False
+    try:
+        peer_ip = normalize_ip(request.remote or "")
+    except ValueError:
+        return False
+    return is_private_or_loopback(peer_ip)
+
+
 def _extract_client_ip(request: web.Request, config: Config):
-    if config.trust_proxy:
-        forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        if forwarded:
-            return normalize_ip(forwarded)
+    if _from_trusted_proxy(request, config):
+        for candidate in (
+            request.headers.get("X-Forwarded-For", "").split(",")[0].strip(),
+            request.headers.get("X-Real-IP", "").strip(),
+        ):
+            if candidate:
+                try:
+                    return normalize_ip(candidate)
+                except ValueError:
+                    break
     return normalize_ip(request.remote or "")
 
 
@@ -116,8 +138,18 @@ def _has_explicit_port(host: str) -> bool:
     return ":" in host
 
 
+def _extract_hostname(host: str) -> str:
+    h = host.strip()
+    if h.startswith("["):
+        end = h.find("]")
+        return h[: end + 1].lower() if end != -1 else h.lower()
+    if ":" in h:
+        return h.rsplit(":", 1)[0].lower()
+    return h.lower()
+
+
 def _expected_scheme(request: web.Request, config: Config) -> str:
-    if config.trust_proxy:
+    if _from_trusted_proxy(request, config):
         proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
         if proto in ("http", "https"):
             return proto
@@ -128,12 +160,14 @@ def _expected_scheme(request: web.Request, config: Config) -> str:
 
 
 def _expected_origins(request: web.Request, config: Config) -> set[str]:
+    trusted_proxy = _from_trusted_proxy(request, config)
     scheme = _expected_scheme(request, config)
     origins: set[str] = {f"{scheme}://{request.host}"}
-    fwd_proto, fwd_host = _parse_forwarded_header(request.headers.get("Forwarded", ""))
-    xf_proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+    if not config.tls_enabled:
+        origins.add(f"https://{request.host}")
 
-    if config.trust_proxy:
+    if trusted_proxy:
+        _, fwd_host = _parse_forwarded_header(request.headers.get("Forwarded", ""))
         candidates: list[str] = [request.host]
         xf_host = request.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
         for h in (xf_host, fwd_host):
@@ -147,14 +181,46 @@ def _expected_origins(request: web.Request, config: Config) -> set[str]:
 
         for h in candidates:
             origins.add(f"{scheme}://{h}")
+            if not config.tls_enabled:
+                origins.add(f"https://{h}")
             if valid_port and port_int != default_port and not _has_explicit_port(h):
                 origins.add(f"{scheme}://{h}:{port_int}")
-    elif not config.tls_enabled:
-        # Allow HTTPS proxy forwarding same exact Host even before MOYU_TRUST_PROXY is enabled
-        if xf_proto == "https" or fwd_proto == "https":
-            origins.add(f"https://{request.host}")
+                if not config.tls_enabled:
+                    origins.add(f"https://{h}:{port_int}")
 
     return origins
+
+
+def _is_post_origin_allowed(request: web.Request, config: Config) -> bool:
+    if request.headers.get("X-Moyu") != "1":
+        return False
+    sec_fetch_site = request.headers.get("Sec-Fetch-Site", "").strip().lower()
+    if sec_fetch_site and sec_fetch_site != "same-origin":
+        return False
+
+    origin = request.headers.get("Origin", "").strip()
+    parsed = urllib.parse.urlsplit(origin)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    if config.allowed_hosts and not _is_host_allowed(parsed.netloc, config):
+        return False
+    if origin in _expected_origins(request, config):
+        return True
+
+    if _from_trusted_proxy(request, config):
+        if sec_fetch_site == "same-origin":
+            return True
+        _, fwd_host = _parse_forwarded_header(request.headers.get("Forwarded", ""))
+        xf_host = request.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
+        candidate_hostnames = {
+            _extract_hostname(h) for h in (request.host, xf_host, fwd_host) if h
+        }
+        if _extract_hostname(parsed.netloc) in candidate_hostnames and (
+            not config.tls_enabled or parsed.scheme == "https"
+        ):
+            return True
+
+    return False
 
 
 def _is_host_allowed(host: str, config: Config) -> bool:
@@ -190,26 +256,38 @@ def create_app(config: Config | None = None) -> web.Application:
             raise web.HTTPForbidden()
 
         if request.path == "/health" and request.method == "GET":
-            if is_loopback(client_ip) or is_ip_allowed(client_ip, cfg.allowed_client_nets):
+            if (
+                not cfg.allowed_client_nets
+                or is_loopback(client_ip)
+                or is_ip_allowed(client_ip, cfg.allowed_client_nets)
+            ):
                 return await handler(request)
             raise web.HTTPForbidden()
 
-        if not is_ip_allowed(client_ip, cfg.allowed_client_nets):
+        if cfg.allowed_client_nets and not is_ip_allowed(client_ip, cfg.allowed_client_nets):
             logger.warning("Blocked request from disallowed client IP: %s", client_ip)
             raise web.HTTPForbidden()
-        if not _is_host_allowed(request.host, cfg):
+
+        trusted_proxy = _from_trusted_proxy(request, cfg)
+        xf_host = request.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
+        host_ok = _is_host_allowed(request.host, cfg) or (
+            trusted_proxy and bool(xf_host) and _is_host_allowed(xf_host, cfg)
+        )
+        if not host_ok:
             logger.warning("Blocked request with disallowed Host: %s", request.host)
             raise web.HTTPForbidden()
 
         request["client_ip"] = str(client_ip)
+        request["trusted_proxy"] = trusted_proxy
+        request["is_https"] = _expected_scheme(request, cfg) == "https"
 
         if request.method == "POST":
-            origin = request.headers.get("Origin", "")
-            expected = _expected_origins(request, cfg)
-            if origin not in expected or request.headers.get("X-Moyu") != "1":
+            if not _is_post_origin_allowed(request, cfg):
+                origin = request.headers.get("Origin", "")
+                expected = _expected_origins(request, cfg)
                 logger.warning(
                     "CSRF/Origin check failed: path=%s origin=%r expected=%s host=%r "
-                    "xf_proto=%r xf_host=%r xf_port=%r x_moyu=%r trust_proxy=%s",
+                    "xf_proto=%r xf_host=%r xf_port=%r sec_fetch_site=%r x_moyu=%r trust_proxy=%s trusted_peer=%s",
                     request.path,
                     origin,
                     sorted(expected),
@@ -217,12 +295,14 @@ def create_app(config: Config | None = None) -> web.Application:
                     request.headers.get("X-Forwarded-Proto", ""),
                     request.headers.get("X-Forwarded-Host", ""),
                     request.headers.get("X-Forwarded-Port", ""),
+                    request.headers.get("Sec-Fetch-Site", ""),
                     request.headers.get("X-Moyu", ""),
                     cfg.trust_proxy,
+                    trusted_proxy,
                 )
                 return fail(
-                    "请求同源校验失败：如通过反向代理访问，请在「管理中心 → 网络与安全」开启信任反代（或设置 MOYU_TRUST_PROXY=true）"
-                    "并确保反代透传 Host 与 X-Forwarded-Proto 请求头。",
+                    "请求同源校验失败：请确保反向代理透传 Host 与 X-Forwarded-Proto 请求头，"
+                    "并在「管理中心 → 网络与安全」确认已开启信任反代。",
                     403,
                 )
 

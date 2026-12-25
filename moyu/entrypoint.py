@@ -100,7 +100,7 @@ def ensure_tls_cert(config: Config) -> bool:
 
 
 def _ensure_default_admin_dir(config: Config) -> None:
-    """Best-effort create <root>/admin when using a single unlabelled local root."""
+    """Best-effort create <root>/admin/default when using a single unlabelled local root."""
     if len(config.local_roots) != 1:
         return
     labels = config.local_root_labels
@@ -109,7 +109,7 @@ def _ensure_default_admin_dir(config: Config) -> None:
     root = config.local_roots[0]
     try:
         if root.is_dir():
-            (root / "admin").mkdir(exist_ok=True)
+            (root / "admin" / "default").mkdir(parents=True, exist_ok=True)
     except OSError:
         pass
 
@@ -124,6 +124,7 @@ def ensure_admin(config: Config) -> str | None:
     try:
         accounts = AccountService(db, config)
         if accounts.get_user("admin"):
+            logger.info("Existing admin account found in database; keeping stored credentials.")
             return None
 
         env_pw = os.environ.get("MOYU_ADMIN_PASSWORD", "")

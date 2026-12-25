@@ -58,7 +58,7 @@ docker compose up -d
 
 启动后访问：`http://宿主机IP:8443`
 
-- **默认不启用内置 TLS / 自签名证书**：服务直接以 HTTP 提供，适合放在 Nginx/Caddy 等 HTTPS 反向代理之后。反向代理需在网页「管理中心 → 网络与安全」开启信任反代（或设置 `MOYU_TRUST_PROXY=true`），并传递 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto`；登录、上传等 POST 请求依赖这些头完成同源校验。Nginx 还需将 `client_max_body_size` 调整到至少 `64m`。
+- **默认不启用内置 TLS / 自签名证书，开箱即用适配反向代理**：服务直接以 HTTP 提供，默认信任来自私网/回环反向代理（Nginx / Lucky / Caddy / 飞牛反代等）的转发头，不限制客户端来源 IP，且 `Cookie Secure` 默认按访问协议自动切换——**HTTPS 反代（含高位端口）与局域网 HTTP 直连可同时正常登录**。Nginx 建议将 `client_max_body_size` 调整到至少 `64m`；如需收紧客户端网段或 Host 白名单，可在网页「管理中心 → 网络与安全」随时配置。
 - **网页热更新系统设置**：`docker-compose.yml` 仅保留端口、挂载、时区、初始管理员密码与 `MOYU_TLS_ENABLED` 等必需启动项；反代、Cookie Secure、Host 白名单、客户端/NAS 网段、WebDAV 策略、新用户默认目录、日志级别均可在「管理中心 → 网络与安全」中热更新（内置防锁死校验与「恢复环境变量默认」按钮）。
 - **需要应用直接提供 HTTPS**：设置 `MOYU_TLS_ENABLED=true`，首次启动会自动生成自签名证书（可用 `MOYU_CERT_SANS` 添加局域网 IP 或域名）。默认的 HTTP 模式只建议在内网使用，或置于反向代理之后，不要把 8443 端口直接暴露到公网。
 - **本地目录、网页新建子目录与多用户隔离**：

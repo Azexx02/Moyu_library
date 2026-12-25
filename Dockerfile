@@ -20,11 +20,11 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid "${GID}" moyu \
     && useradd --uid "${UID}" --gid "${GID}" --no-create-home --home-dir /app --shell /usr/sbin/nologin moyu \
-    && mkdir -p /app /var/lib/moyu /run/moyu-office /library /library/admin \
-    && chown moyu:moyu /app /var/lib/moyu /run/moyu-office /library /library/admin \
+    && mkdir -p /app /var/lib/moyu /run/moyu-office /library /library/admin /library/admin/default \
+    && chown moyu:moyu /app /var/lib/moyu /run/moyu-office /library /library/admin /library/admin/default \
     && chmod 0700 /var/lib/moyu \
     && chmod 0750 /run/moyu-office \
-    && chmod 0755 /library /library/admin
+    && chmod 0755 /library /library/admin /library/admin/default
 
 WORKDIR /app
 

@@ -1185,6 +1185,109 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r3.status, 403)
                 self.assertIn("同源校验失败", (await r3.json())["error"])
 
+        # 3. Default Config.from_env behind reverse proxy (IPv4/IPv6, high-port, barebones proxy, dual Cookie Secure)
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            cfg_default = Config.from_env({"MOYU_STATE_DIR": str(state)})
+            app_def = create_app(cfg_default)
+            app_def[ACCOUNTS_KEY].create_user("admin", "pw-1", admin=True, editor=True)
+            async with TestClient(TestServer(app_def)) as cli:
+                # Public IPv4 forwarded by local/LAN proxy
+                r_v4 = await cli.post(
+                    "/signin",
+                    headers={
+                        "Host": "moyu.example.com",
+                        "Origin": "https://moyu.example.com",
+                        "X-Forwarded-For": "203.0.113.45",
+                        "X-Forwarded-Proto": "https",
+                        "X-Moyu": "1",
+                    },
+                    json={"name": "admin", "pw": "pw-1"},
+                )
+                self.assertEqual(r_v4.status, 200)
+                self.assertTrue(bool(r_v4.cookies["moyu2"].get("secure")))
+
+                # Public IPv6 forwarded by local/LAN proxy
+                r_v6 = await cli.post(
+                    "/signin",
+                    headers={
+                        "Host": "moyu.example.com",
+                        "Origin": "https://moyu.example.com",
+                        "X-Forwarded-For": "240e:345:1::1",
+                        "X-Forwarded-Proto": "https",
+                        "X-Moyu": "1",
+                    },
+                    json={"name": "admin", "pw": "pw-1"},
+                )
+                self.assertEqual(r_v6.status, 200)
+
+                # Plain HTTP LAN login gets non-Secure cookie in auto mode
+                r_lan = await cli.post(
+                    "/signin",
+                    headers={
+                        "Host": "192.168.1.10:8443",
+                        "Origin": "http://192.168.1.10:8443",
+                        "X-Moyu": "1",
+                    },
+                    json={"name": "admin", "pw": "pw-1"},
+                )
+                self.assertEqual(r_lan.status, 200)
+                self.assertFalse(bool(r_lan.cookies["moyu2"].get("secure")))
+
+                # High-port proxy without X-Forwarded-Port
+                r_hp = await cli.post(
+                    "/signin",
+                    headers={
+                        "Host": "moyu.example.com",
+                        "Origin": "https://moyu.example.com:18443",
+                        "X-Forwarded-Proto": "https",
+                        "X-Moyu": "1",
+                    },
+                    json={"name": "admin", "pw": "pw-1"},
+                )
+                self.assertEqual(r_hp.status, 200)
+
+                # Barebones proxy rewriting Host with no X-Forwarded-Host/Proto, browser sends Sec-Fetch-Site: same-origin
+                r_bare = await cli.post(
+                    "/signin",
+                    headers={
+                        "Host": "127.0.0.1:8443",
+                        "Origin": "https://moyu.example.com:18443",
+                        "Sec-Fetch-Site": "same-origin",
+                        "X-Moyu": "1",
+                    },
+                    json={"name": "admin", "pw": "pw-1"},
+                )
+                self.assertEqual(r_bare.status, 200)
+                self.assertTrue(bool(r_bare.cookies["moyu2"].get("secure")))
+
+                # Cross-site attack rejected even with matching Origin
+                r_xs = await cli.post(
+                    "/signin",
+                    headers={
+                        "Host": "moyu.example.com",
+                        "Origin": "https://moyu.example.com",
+                        "Sec-Fetch-Site": "cross-site",
+                        "X-Forwarded-Proto": "https",
+                        "X-Moyu": "1",
+                    },
+                    json={"name": "admin", "pw": "pw-1"},
+                )
+                self.assertEqual(r_xs.status, 403)
+
+                # Mismatched Origin without Sec-Fetch-Site: same-origin rejected
+                r_evil = await cli.post(
+                    "/signin",
+                    headers={
+                        "Host": "moyu.example.com",
+                        "Origin": "https://evil.example.com",
+                        "X-Forwarded-Proto": "https",
+                        "X-Moyu": "1",
+                    },
+                    json={"name": "admin", "pw": "pw-1"},
+                )
+                self.assertEqual(r_evil.status, 403)
+
     async def test_system_config_hot_reload_and_anti_lockout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
@@ -1317,15 +1420,47 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app2[CONFIG_KEY].default_user_local_roots, "/library/{user}")
             self.assertEqual(app2[CONFIG_KEY].log_level, "DEBUG")
 
-            # Reset back to env defaults
+            # Clearing allowed_client_nets to empty string allows all clients and persists across restart
             async with TestClient(TestServer(app2)) as cli2:
                 ra2 = await cli2.post(
                     "/signin", headers=hdrs, json={"name": "admin", "pw": "adm-pw"}
                 )
                 self.assertEqual(ra2.status, 200)
                 adm_hdrs2 = {**hdrs, "Cookie": "moyu2=" + ra2.cookies["moyu2"].value}
-                r_rst = await cli2.post(
-                    "/system/config", headers=adm_hdrs2, json={"reset": True}
+
+                r_clr = await cli2.post(
+                    "/system/config",
+                    headers=adm_hdrs2,
+                    json={"allowed_client_nets": ""},
+                )
+                self.assertEqual(r_clr.status, 200)
+                self.assertEqual((await r_clr.json())["allowed_client_nets"], "")
+                self.assertEqual(app2[CONFIG_KEY].allowed_client_nets, ())
+
+            cfg_fresh3 = Config(
+                host="0.0.0.0",
+                port=8443,
+                allowed_client_nets=(ipaddress.ip_network("127.0.0.0/8"),),
+                allowed_nas_nets=(ipaddress.ip_network("192.168.0.0/16"),),
+                state_dir=state,
+                tls_enabled=False,
+                trust_proxy=False,
+                cookie_secure=False,
+                cookie_secure_mode="auto",
+                log_level="INFO",
+            )
+            app3 = create_app(cfg_fresh3)
+            self.assertEqual(app3[CONFIG_KEY].allowed_client_nets, ())
+
+            # Reset back to env defaults
+            async with TestClient(TestServer(app3)) as cli3:
+                ra3 = await cli3.post(
+                    "/signin", headers=hdrs, json={"name": "admin", "pw": "adm-pw"}
+                )
+                self.assertEqual(ra3.status, 200)
+                adm_hdrs3 = {**hdrs, "Cookie": "moyu2=" + ra3.cookies["moyu2"].value}
+                r_rst = await cli3.post(
+                    "/system/config", headers=adm_hdrs3, json={"reset": True}
                 )
                 self.assertEqual(r_rst.status, 200)
                 rst = await r_rst.json()

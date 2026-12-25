@@ -434,11 +434,24 @@ class AccountService:
         self.logins[token] = session
         self.db.add_audit(user["name"], client_ip, "signin_ok")
 
+        if self.config.cookie_secure_mode == "true":
+            use_secure_cookie = True
+        elif self.config.cookie_secure_mode == "false":
+            use_secure_cookie = False
+        else:
+            use_secure_cookie = bool(
+                self.config.tls_enabled
+                or request.get("is_https")
+                or (
+                    request.get("trusted_proxy")
+                    and request.headers.get("Origin", "").startswith("https://")
+                )
+            )
         response = self.user_info_response(session)
         response.set_cookie(
             COOKIE_NAME,
             token,
-            secure=self.config.cookie_secure,
+            secure=use_secure_cookie,
             httponly=True,
             samesite="Strict",
             max_age=age if keep else None,

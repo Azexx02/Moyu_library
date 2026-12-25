@@ -13,7 +13,9 @@ from moyu.config import (
     _parse_bool,
     _parse_list,
     _parse_networks,
+    _parse_optional_networks,
     is_ip_allowed,
+    is_private_or_loopback,
     normalize_ip,
 )
 from moyu.db import Database
@@ -38,7 +40,7 @@ SETTING_KEYS: dict[str, str] = {
 
 def _compute_cookie_secure(mode: str, tls_enabled: bool, trust_proxy: bool) -> bool:
     if mode == "auto":
-        return bool(tls_enabled or trust_proxy)
+        return bool(tls_enabled)
     return mode == "true"
 
 
@@ -123,7 +125,9 @@ class SystemConfigService:
                     self._set_attr(field_name, mode)
                 elif field_name == "allowed_hosts":
                     self._set_attr(field_name, _validate_hosts(raw))
-                elif field_name in ("allowed_client_nets", "allowed_nas_nets"):
+                elif field_name == "allowed_client_nets":
+                    self._set_attr(field_name, _parse_optional_networks(raw))
+                elif field_name == "allowed_nas_nets":
                     self._set_attr(field_name, _parse_networks(raw))
                 elif field_name == "default_user_local_roots":
                     self._set_attr(field_name, raw.strip()[:500] or "none")
@@ -209,10 +213,8 @@ class SystemConfigService:
 
             if "allowed_client_nets" in payload:
                 raw_cn = str(payload["allowed_client_nets"]).strip()
-                if not raw_cn:
-                    raise ValueError("允许访问的客户端网段不能为空。")
                 try:
-                    cand_client_nets = _parse_networks(raw_cn)
+                    cand_client_nets = _parse_optional_networks(raw_cn)
                 except ValueError as exc:
                     raise ValueError(f"客户端网段 CIDR 格式无效: {exc}") from exc
             else:
@@ -256,17 +258,24 @@ class SystemConfigService:
 
         # Anti-lockout validation using the *candidate* trust_proxy and allowlists
         try:
-            if cand_trust_proxy:
-                xff = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-                raw_ip = xff if xff else (request.remote or "")
-            else:
-                raw_ip = request.remote or ""
-            cand_ip = normalize_ip(raw_ip)
+            peer_ip = normalize_ip(request.remote or "")
+            cand_ip = peer_ip
+            if cand_trust_proxy and is_private_or_loopback(peer_ip):
+                for candidate in (
+                    request.headers.get("X-Forwarded-For", "").split(",")[0].strip(),
+                    request.headers.get("X-Real-IP", "").strip(),
+                ):
+                    if candidate:
+                        try:
+                            cand_ip = normalize_ip(candidate)
+                        except ValueError:
+                            pass
+                        break
         except ValueError:
             return fail(
                 "防锁死校验未通过：无法解析当前访问 IP，已取消保存。", 400
             )
-        if not is_ip_allowed(cand_ip, cand_client_nets):
+        if cand_client_nets and not is_ip_allowed(cand_ip, cand_client_nets):
             return fail(
                 f"防锁死校验未通过：当前访问 IP ({cand_ip}) 不在新的允许客户端网段内，已取消保存。",
                 400,

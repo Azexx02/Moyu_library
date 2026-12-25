@@ -10,7 +10,7 @@ from pathlib import Path
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
-DEFAULT_CLIENT_NETS = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8"
+DEFAULT_CLIENT_NETS = ""
 DEFAULT_NAS_NETS = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 
 
@@ -41,6 +41,12 @@ def _parse_networks(raw: str) -> tuple[IPNetwork, ...]:
     if not nets:
         raise ValueError("At least one CIDR network must be configured")
     return tuple(nets)
+
+
+def _parse_optional_networks(raw: str) -> tuple[IPNetwork, ...]:
+    if not raw.strip():
+        return ()
+    return _parse_networks(raw)
 
 
 def _parse_list(raw: str | None) -> tuple[str, ...]:
@@ -94,15 +100,18 @@ def is_loopback(ip: IPAddress) -> bool:
     return ip.is_loopback
 
 
+def is_private_or_loopback(ip: IPAddress) -> bool:
+    """Return True if *ip* is a private, loopback, or link-local address."""
+    return bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+
+
 @dataclass(frozen=True)
 class Config:
     """Immutable application configuration loaded from environment variables."""
 
     host: str = "0.0.0.0"
     port: int = 8443
-    allowed_client_nets: tuple[IPNetwork, ...] = field(
-        default_factory=lambda: _parse_networks(DEFAULT_CLIENT_NETS)
-    )
+    allowed_client_nets: tuple[IPNetwork, ...] = ()
     allowed_nas_nets: tuple[IPNetwork, ...] = field(
         default_factory=lambda: _parse_networks(DEFAULT_NAS_NETS)
     )
@@ -117,7 +126,7 @@ class Config:
     cert_file: Path = Path("state/certs/cert.pem")
     key_file: Path = Path("state/certs/key.pem")
     cert_sans: tuple[str, ...] = ()
-    trust_proxy: bool = False
+    trust_proxy: bool = True
     cookie_secure: bool = False
     cookie_secure_mode: str = "auto"
     office_socket: str = "/run/moyu-office/convert"
@@ -155,7 +164,7 @@ class Config:
         raw_client = src.get("MOYU_ALLOWED_CLIENT_NETS", "").strip()
         raw_nas = src.get("MOYU_ALLOWED_NAS_NETS", "").strip()
 
-        client_nets = _parse_networks(raw_client or lan_fallback or DEFAULT_CLIENT_NETS)
+        client_nets = _parse_optional_networks(raw_client or lan_fallback or DEFAULT_CLIENT_NETS)
         nas_nets = _parse_networks(raw_nas or lan_fallback or DEFAULT_NAS_NETS)
 
         allowed_hosts = _parse_list(src.get("MOYU_ALLOWED_HOSTS"))
@@ -176,11 +185,11 @@ class Config:
         key_file = Path(key_raw) if key_raw else state_dir / "certs" / "key.pem"
         cert_sans = _parse_list(src.get("MOYU_CERT_SANS"))
 
-        trust_proxy = _parse_bool(src.get("MOYU_TRUST_PROXY"), False)
+        trust_proxy = _parse_bool(src.get("MOYU_TRUST_PROXY"), True)
         raw_cookie_secure = src.get("MOYU_COOKIE_SECURE", "").strip()
         if raw_cookie_secure == "":
             cookie_secure_mode = "auto"
-            cookie_secure = tls_enabled or trust_proxy
+            cookie_secure = tls_enabled
         else:
             cookie_secure = _parse_bool(raw_cookie_secure, False)
             cookie_secure_mode = "true" if cookie_secure else "false"

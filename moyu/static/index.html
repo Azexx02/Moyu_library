@@ -625,14 +625,14 @@
                   <label class="switchRow">
                     <span class="switchCopy">
                       <strong>信任反向代理请求头</strong>
-                      <small>解析 X-Forwarded-For / Proto / Host，部署在 Nginx / Caddy / Lucky 后请开启</small>
+                      <small>默认开启，自动适配内网/Docker 反向代理（Nginx / Lucky / Caddy / 飞牛反代等）；仅信任私网与回环来源</small>
                     </span>
                     <input type="checkbox" id="sysTrustProxy" class="switchInput">
                   </label>
                   <div class="formGrid2">
                     <label>Cookie Secure 策略
                       <select id="sysCookieSecure">
-                        <option value="auto">自动（开启 TLS 或反代时启用）</option>
+                        <option value="auto">自动（按访问协议：HTTPS 自动启用，局域网 HTTP 兼容）</option>
                         <option value="true">始终开启（仅 HTTPS）</option>
                         <option value="false">关闭（允许局域网 HTTP 登录）</option>
                       </select>
@@ -650,8 +650,8 @@
                       <small>内置防锁死校验：保存前会自动检查当前 IP 与域名是否仍被放行。</small>
                     </div>
                   </div>
-                  <label>允许访问的客户端网段（CIDR，逗号分隔）
-                    <input id="sysClientNets" required placeholder="10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8" maxlength="500" spellcheck="false">
+                  <label>允许访问的客户端网段（留空不限，支持反代公网 IPv4/IPv6）
+                    <input id="sysClientNets" placeholder="留空允许所有 IP；如需仅限局域网可填 192.168.1.0/24" maxlength="500" spellcheck="false">
                   </label>
                   <label>允许连接的 NAS / 存储网段（CIDR，逗号分隔）
                     <input id="sysNasNets" required placeholder="10.0.0.0/8,172.16.0.0/12,192.168.0.0/16" maxlength="500" spellcheck="false">

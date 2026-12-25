@@ -3433,10 +3433,16 @@ function applySysConfigUI(cfg) {
   $("sysLogLevel").value = cfg.log_level || "INFO";
 
   const roots = cfg.local_roots?.length ? cfg.local_roots.join("、") : "未配置";
+  const cookieDesc =
+    cfg.cookie_secure_mode === "auto"
+      ? "按访问协议自动（HTTPS 启用 / HTTP 兼容）"
+      : cfg.cookie_secure_effective
+        ? "始终开启"
+        : "关闭";
   $("sysCfgInfo").textContent =
     `启动级只读项：内置 TLS = ${cfg.tls_enabled ? "已开启" : "已关闭（推荐由反代终结 HTTPS）"} · ` +
     `本地目录全局上限 (MOYU_LOCAL_ROOTS) = ${roots}。` +
-    `当前 Cookie Secure 实际生效值：${cfg.cookie_secure_effective ? "开启" : "关闭"}。`;
+    `当前 Cookie Secure 策略：${cookieDesc}。`;
   const ov = cfg.overridden || [];
   $("sysCfgState").textContent = ov.length
     ? `当前已有 ${ov.length} 项通过网页覆盖持久化：${ov.join(", ")}`

@@ -18,7 +18,10 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.host, "0.0.0.0")
         self.assertEqual(cfg.port, 8443)
         self.assertFalse(cfg.tls_enabled)
+        self.assertTrue(cfg.trust_proxy)
+        self.assertEqual(cfg.cookie_secure_mode, "auto")
         self.assertFalse(cfg.cookie_secure)
+        self.assertEqual(cfg.allowed_client_nets, ())
         self.assertEqual(cfg.state_dir, Path("state"))
         self.assertEqual(cfg.cert_file, Path("state/certs/cert.pem"))
         self.assertEqual(cfg.key_file, Path("state/certs/key.pem"))
@@ -69,7 +72,15 @@ class TestConfig(unittest.TestCase):
     def test_cookie_secure_with_proxy(self) -> None:
         cfg = Config.from_env({"MOYU_TLS_ENABLED": "false", "MOYU_TRUST_PROXY": "true"})
         self.assertFalse(cfg.tls_enabled)
-        self.assertTrue(cfg.cookie_secure)
+        self.assertTrue(cfg.trust_proxy)
+        self.assertEqual(cfg.cookie_secure_mode, "auto")
+        self.assertFalse(cfg.cookie_secure)
+
+        cfg_explicit = Config.from_env(
+            {"MOYU_TLS_ENABLED": "false", "MOYU_COOKIE_SECURE": "true"}
+        )
+        self.assertEqual(cfg_explicit.cookie_secure_mode, "true")
+        self.assertTrue(cfg_explicit.cookie_secure)
 
     def test_labeled_local_roots(self) -> None:
         cfg = Config.from_env(
