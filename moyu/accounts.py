@@ -203,6 +203,9 @@ class AccountService:
 
     def user_info_response(self, session: dict[str, Any]) -> web.Response:
         user = self.get_user(session["name"])
+        root_pairs = self.config.local_root_labels or tuple(
+            (str(p), p) for p in self.config.local_roots
+        )
         return web.json_response(
             {
                 "name": session["name"],
@@ -211,6 +214,9 @@ class AccountService:
                 "history": self.list_history(session["name"]),
                 "connected": bool(session.get("lib")),
                 "local_roots": [str(p) for p in self.config.local_roots],
+                "local_root_items": [
+                    {"label": label, "path": str(path)} for label, path in root_pairs
+                ],
             }
         )
 

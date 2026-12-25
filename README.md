@@ -52,7 +52,20 @@ docker compose up -d --build
 
 - **默认不启用内置 TLS / 自签名证书**：服务直接以 HTTP 提供，适合放在 Nginx/Caddy 等 HTTPS 反向代理之后。反向代理需设置 `MOYU_TRUST_PROXY=true`，并传递 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto`；登录、上传等 POST 请求依赖这些头完成同源校验。Nginx 还需将 `client_max_body_size` 调整到至少 `64m`。
 - **需要应用直接提供 HTTPS**：设置 `MOYU_TLS_ENABLED=true`，首次启动会自动生成自签名证书（可用 `MOYU_CERT_SANS` 添加局域网 IP 或域名）。默认的 HTTP 模式只建议在内网使用，或置于反向代理之后，不要把 8443 端口直接暴露到公网。
-- **本地目录即插即用**：将漫画/文档放入宿主机 `./library`，在网页选择「本地目录」填写 `/library` 即可免账号密码直接阅读与编辑。
+- **本地目录即插即用（支持多个书库源）**：Docker 可以挂载任意多个本地目录：
+  - 方式一（推荐）：在 `docker-compose.yml` 的 `volumes` 下挂载多个路径，例如：
+    ```yaml
+    volumes:
+      - moyu_data:/var/lib/moyu
+      - /mnt/disk1/comics:/library/comics
+      - /mnt/disk2/docs:/library/docs
+    ```
+    然后在 `.env` 中配置带显示名称的根目录（`名称=路径`）：
+    ```dotenv
+    MOYU_LOCAL_ROOTS=漫画库=/library/comics,文档库=/library/docs
+    ```
+    网页选择「本地目录」后会出现对应的快捷按钮，点击即可填入连接（仍保持断开重连的隐私机制）。
+  - 方式二：远程 **SMB / WebDAV** 无需挂载任何 Docker 卷，可在网页端直接连接任意数量的共享目录或不同服务器。
 - **忘记管理员密码 / 命令行重置**：
   ```bash
   docker exec -it moyu-web python -m moyu.entrypoint reset-password admin
@@ -93,7 +106,7 @@ docker compose up -d --build
 python3 deploy/systemd/install.py --check
 sudo apt update
 sudo apt install python3.12-venv libreoffice-writer fonts-noto-cjk 7zip libarchive-tools tesseract-ocr tesseract-ocr-jpn tesseract-ocr-jpn-vert tesseract-ocr-chi-sim tesseract-ocr-chi-tra tesseract-ocr-eng tesseract-ocr-kor
-sudo /usr/bin/python3 deploy/systemd/install.py 192.168.1.170
+sudo /usr/bin/python3 deploy/systemd/install.py 192.168.1.10
 ```
 
 裸机安装默认同样监听 HTTP（`http://<IP>:8443`）。需要应用直接提供 HTTPS 时，在 `/etc/moyu/moyu.env` 中设置 `MOYU_TLS_ENABLED=true` 后重启服务（首次启动自动生成自签名证书），或置于反向代理之后。

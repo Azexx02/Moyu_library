@@ -14,8 +14,11 @@ services:
       - "${MOYU_PORT:-8443}:8443"
     volumes:
       - moyu_data:/var/lib/moyu
-      # 本地漫画/文档目录挂载，容器内通过「本地目录」填写 /library 即可直接读取
+      # 本地漫画/文档目录挂载，可添加任意多条映射（如多个磁盘或不同文件夹）
       - ./library:/library
+      # 多书库示例（取消注释后在 .env 中设置 MOYU_LOCAL_ROOTS=漫画库=/comics,文档库=/docs）：
+      # - /path/to/comics:/comics
+      # - /path/to/docs:/docs:ro
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       MOYU_HOST: "0.0.0.0"

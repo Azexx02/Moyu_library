@@ -49,10 +49,31 @@ def _parse_list(raw: str | None) -> tuple[str, ...]:
     return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
-def _parse_paths(raw: str | None) -> tuple[Path, ...]:
+def _parse_local_roots(
+    raw: str | None,
+) -> tuple[tuple[Path, ...], tuple[tuple[str, Path], ...]]:
+    """Parse ``MOYU_LOCAL_ROOTS`` supporting optional ``label=path`` syntax."""
     if not raw:
-        return ()
-    return tuple(Path(item.strip()) for item in raw.split(",") if item.strip())
+        return (), ()
+    roots: list[Path] = []
+    labeled: list[tuple[str, Path]] = []
+    for item in raw.split(","):
+        token = item.strip()
+        if not token:
+            continue
+        if "=" in token:
+            left, right = token.split("=", 1)
+            label = left.strip()
+            path_str = right.strip()
+            if label and path_str and "/" not in label and "\\" not in label:
+                path_obj = Path(path_str)
+                roots.append(path_obj)
+                labeled.append((label, path_obj))
+                continue
+        path_obj = Path(token)
+        roots.append(path_obj)
+        labeled.append((token, path_obj))
+    return tuple(roots), tuple(labeled)
 
 
 def normalize_ip(raw: str) -> IPAddress:
@@ -87,6 +108,7 @@ class Config:
     )
     allowed_hosts: tuple[str, ...] = ()
     local_roots: tuple[Path, ...] = ()
+    local_root_labels: tuple[tuple[str, Path], ...] = ()
     allow_public_webdav: bool = False
     webdav_verify_tls: bool = True
     state_dir: Path = Path("state")
@@ -135,7 +157,7 @@ class Config:
         nas_nets = _parse_networks(raw_nas or lan_fallback or DEFAULT_NAS_NETS)
 
         allowed_hosts = _parse_list(src.get("MOYU_ALLOWED_HOSTS"))
-        local_roots = _parse_paths(src.get("MOYU_LOCAL_ROOTS"))
+        local_roots, local_root_labels = _parse_local_roots(src.get("MOYU_LOCAL_ROOTS"))
         allow_public_webdav = _parse_bool(src.get("MOYU_ALLOW_PUBLIC_WEBDAV"), False)
         webdav_verify_tls = _parse_bool(src.get("MOYU_WEBDAV_VERIFY_TLS"), True)
 
@@ -167,6 +189,7 @@ class Config:
             allowed_nas_nets=nas_nets,
             allowed_hosts=allowed_hosts,
             local_roots=local_roots,
+            local_root_labels=local_root_labels,
             allow_public_webdav=allow_public_webdav,
             webdav_verify_tls=webdav_verify_tls,
             state_dir=state_dir,

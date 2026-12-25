@@ -42,7 +42,7 @@ const protoLabels = {
     kicker: "NAS  /  SMB",
     hint: "连接 SMB 共享目录，阅读漫画（含 ZIP/CBZ）和文档。",
     pathLabel: "共享路径",
-    placeholder: "\\\\192.168.1.100\\漫画\\EHViewer",
+    placeholder: "\\\\192.168.1.100\\共享目录\\漫画",
     userPlaceholder: "输入 SMB 账号",
   },
   local: {
@@ -54,7 +54,7 @@ const protoLabels = {
   },
   webdav: {
     kicker: "NET  /  WEBDAV",
-    hint: "连接飞牛 / 群晖 / Alist / Nextcloud 等 WebDAV 服务。",
+    hint: "连接 NAS / Alist / Nextcloud 等 WebDAV 服务。",
     pathLabel: "WebDAV 地址",
     placeholder: "https://192.168.1.100:5006/comics",
     userPlaceholder: "账号（匿名可留空）",
@@ -154,16 +154,19 @@ for (const btn of $("protoTabs").querySelectorAll("button")) {
 function renderLocalRootChips() {
   const box = $("localRoots");
   box.replaceChildren();
-  const roots = me?.local_roots || [];
-  for (const root of roots) {
-    const chip = make("button", "", root);
+  const rootItems = me?.local_root_items?.length
+    ? me.local_root_items
+    : (me?.local_roots || []).map((p) => ({ label: p, path: p }));
+  for (const item of rootItems) {
+    const chip = make("button", "", item.label);
     chip.type = "button";
+    chip.title = item.path;
     chip.onclick = () => {
-      $("path").value = root;
+      $("path").value = item.path;
     };
     box.append(chip);
   }
-  box.hidden = activeProto !== "local" || !roots.length;
+  box.hidden = activeProto !== "local" || !rootItems.length;
 }
 
 $("eye").onclick = () => {

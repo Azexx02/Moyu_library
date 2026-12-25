@@ -70,6 +70,23 @@ class TestConfig(unittest.TestCase):
         self.assertFalse(cfg.tls_enabled)
         self.assertTrue(cfg.cookie_secure)
 
+    def test_labeled_local_roots(self) -> None:
+        cfg = Config.from_env(
+            {"MOYU_LOCAL_ROOTS": "漫画库=/library/comics, /library/docs, 电子书=/books"}
+        )
+        self.assertEqual(
+            cfg.local_roots,
+            (Path("/library/comics"), Path("/library/docs"), Path("/books")),
+        )
+        self.assertEqual(
+            cfg.local_root_labels,
+            (
+                ("漫画库", Path("/library/comics")),
+                ("/library/docs", Path("/library/docs")),
+                ("电子书", Path("/books")),
+            ),
+        )
+
     def test_tls_opt_in(self) -> None:
         cfg = Config.from_env({"MOYU_TLS_ENABLED": "true"})
         self.assertTrue(cfg.tls_enabled)
