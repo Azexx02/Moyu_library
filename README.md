@@ -81,8 +81,8 @@ docker compose up -d
     - **登录页完全不提示存在私密空间**：输入普通密码时，完全看不到私密书库、私密连接历史、私密书架/阅读进度/书签，导出 JSON 也不包含私密记录；输入独立密码登录后，可同时在**私密书库与所有普通书库之间无缝切换**。
     - 管理员后台永远无法看到其他用户的私密书库。私密书库进度不写入浏览器 `localStorage`，导出 JSON 需在独立空间内**手动勾选**才会包含私密数据。
   - **多用户目录权限与安全默认策略**：
-    - 推荐将宿主机各人的独立目录分别挂到 `/library/<用户名>`（`/library` 只是统一挂载前缀，不是管理员目录），公共书库挂到 `/library/shared:ro`。
-    - **`MOYU_DEFAULT_USER_LOCAL_ROOTS` 默认为 `none`**：即使你一开始不小心把管理员自己的书库直接挂到了 `/library`，新建普通用户**默认也无法访问 `/library`**，不会泄露管理员的文件。
+    - 默认约定：`/library` 作为全局根目录上限（`MOYU_LOCAL_ROOTS=/library`），`admin` 的默认「我的书库」为 **`/library/admin`**，普通用户独立目录挂到 `/library/<用户名>`，公共书库挂到 `/library/shared:ro`。
+    - **`MOYU_DEFAULT_USER_LOCAL_ROOTS` 默认为 `none`**：新建普通用户默认无法访问 `/library` 下的任何目录，不会泄露管理员或他人文件。
     - 可将 `MOYU_DEFAULT_USER_LOCAL_ROOTS` 设为带 `{user}` 的模板实现全自动隔离（例如 `我的书库=/library/{user},公共书库=/library/shared`），或由管理员在「管理 → 用户管理 → 目录权限」中逐个分配（填 `*` 表示共享全局 `MOYU_LOCAL_ROOTS`）。
     - 系统始终强制校验普通用户的目录必须位于全局 `MOYU_LOCAL_ROOTS` 范围内。
   - **远程 SMB / WebDAV** 无需挂载任何 Docker 卷，可在网页端直接连接任意数量的不同服务器或共享目录。

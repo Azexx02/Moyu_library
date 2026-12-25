@@ -576,8 +576,21 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
                 db.close()
 
     async def test_dual_password_private_vault_and_library_switching(self) -> None:
-        # 1. Admin creates shared library, pre-registered missing dir, and auto_home user
-        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        # 1. Admin default home points to <local_root>/admin (not raw <local_root>)
+        admin_home = self.local_root / "admin"
+        admin_home.mkdir()
+        (admin_home / "admin_only.txt").write_bytes(b"admin note")
+        admin_info = await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        admin_home_entries = [x for x in admin_info["libraries"] if x["id"] == "env:admin-home"]
+        self.assertEqual(len(admin_home_entries), 1)
+        self.assertEqual(admin_home_entries[0]["name"], "我的书库")
+        self.assertEqual(admin_home_entries[0]["path"], str(admin_home))
+        self.assertFalse(any(x["path"] == str(self.local_root) for x in admin_info["libraries"]))
+        await self._api("/connect", {"library_id": "env:admin-home"})
+        admin_books = await self._api("/books?start=0")
+        self.assertEqual([b[1] for b in admin_books["items"]], ["admin_only.txt"])
+
+        # Admin creates shared library, pre-registered missing dir, and auto_home user
         shared_dir = self.local_root / "shared_comics"
         res_shared = await self._api(
             "/libraries",

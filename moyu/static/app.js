@@ -49,7 +49,7 @@ const protoLabels = {
     kicker: "DISK  /  LOCAL",
     hint: "直接读取服务器或 Docker 挂载的本地目录，免填账号密码。",
     pathLabel: "本地目录路径",
-    placeholder: "/library",
+    placeholder: "/library/admin",
     userPlaceholder: "",
   },
   webdav: {
@@ -145,7 +145,12 @@ function setProtocol(proto, clearFields = false) {
     btn.classList.toggle("selected", btn.dataset.proto === activeProto);
   }
   if (clearFields) {
-    $("path").value = isLocal && me?.local_roots?.length === 1 ? me.local_roots[0] : "";
+    const firstLocalLib = (me?.libraries || []).find(
+      (x) => x.protocol === "local" && x.exists !== false
+    );
+    $("path").value = isLocal
+      ? firstLocalLib?.path || (me?.local_roots?.length === 1 ? me.local_roots[0] : "")
+      : "";
     $("user").value = "";
     $("pw").value = "";
     $("pw").placeholder = isSMB ? "输入账号密码" : "留空则匿名或使用已存密码";
