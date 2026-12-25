@@ -133,6 +133,9 @@ function setProtocol(proto, clearFields = false) {
   $("pwLabel").hidden = isLocal;
   $("savepwLabel").hidden = isLocal;
   $("user").required = isSMB;
+  if (isLocal && !me?.local_roots?.length) {
+    $("protoHint").textContent = "当前账号未分配本地目录权限，请联系管理员在「管理 → 目录权限」中分配，或切换 SMB / WebDAV。";
+  }
   $("localRoots").hidden = !isLocal || !me?.local_roots?.length;
   $("localTools").hidden = !isLocal || !me?.local_roots?.length;
   $("mkdirLocalBtn").hidden = !(isLocal && me?.editor && me?.local_roots?.length);
@@ -1829,7 +1832,7 @@ async function users(data) {
         b.onclick = () => {
           if (action === "roots") {
             const next = prompt(
-              `设置 ${u.name} 可访问的本地目录（必须在 MOYU_LOCAL_ROOTS 范围内；留空则共享全部；支持 名称=路径 逗号分隔）：`,
+              `设置 ${u.name} 可访问的本地目录（必须在 MOYU_LOCAL_ROOTS 范围内；留空则遵循 MOYU_DEFAULT_USER_LOCAL_ROOTS，默认 none 禁止访问；填 * 共享全部；支持 名称=路径 逗号分隔）：`,
               u.local_roots || ""
             );
             if (next === null) return;

@@ -322,7 +322,7 @@
       <form id="newuser">
         <input id="nickname" required placeholder="新账号" autocomplete="off" maxlength="40">
         <input type="password" id="initial" autocomplete="new-password" required minlength="10" placeholder="初始密码，至少 10 个字符">
-        <input id="userRoots" placeholder="可选：限定本地目录（留空则共享全部，如 漫画=/library/a）" maxlength="500">
+        <input id="userRoots" placeholder="可选：限定本地目录（留空按默认策略，默认禁止本地访问）" maxlength="500">
         <label class="check" id="allowWrap"><input type="checkbox" id="allow">允许编辑并同步文件</label>
         <div class="bar formActions">
           <button type="button" id="cancelReset" hidden>取消重置</button>

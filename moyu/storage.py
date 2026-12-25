@@ -109,6 +109,9 @@ def validate_smb_path(path: str, config: Config) -> str:
     return "\\\\" + cleaned
 
 
+_SAFE_USER_RE = re.compile(r"^[\w.-]{1,40}$")
+
+
 def resolve_user_local_roots(
     user_row: Any, config: Config
 ) -> tuple[tuple[Path, ...], tuple[tuple[str, Path], ...]]:
@@ -120,14 +123,27 @@ def resolve_user_local_roots(
     if not global_roots:
         return (), ()
 
+    if user_row["admin"]:
+        return config.local_roots, global_labels
+
     row_keys = user_row.keys() if hasattr(user_row, "keys") else ()
     raw_override = (
         str(user_row["local_roots"] or "").strip() if "local_roots" in row_keys else ""
     )
-    if user_row["admin"] or not raw_override:
+    spec = raw_override if raw_override else config.default_user_local_roots.strip()
+
+    if spec.lower() in ("", "none", "off", "false"):
+        return (), ()
+    if spec.lower() in ("*", "all"):
         return config.local_roots, global_labels
 
-    parsed_roots, parsed_labels = _parse_local_roots(raw_override)
+    if "{user}" in spec:
+        username = str(user_row["name"] or "").strip()
+        if not _SAFE_USER_RE.match(username) or username in (".", ".."):
+            return (), ()
+        spec = spec.replace("{user}", username)
+
+    _parsed_roots, parsed_labels = _parse_local_roots(spec)
     allowed_paths: list[Path] = []
     allowed_labels: list[tuple[str, Path]] = []
     for label, path_obj in parsed_labels:

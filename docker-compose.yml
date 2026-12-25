@@ -12,17 +12,20 @@ services:
       - "${MOYU_PORT:-8443}:8443"
     volumes:
       - moyu_data:/var/lib/moyu
-      # 本地漫画/文档目录挂载，可添加任意多条映射（如多个磁盘或不同文件夹）
+      # 多用户推荐映射方式（宿主机各人目录完全独立，容器内 /library 只是统一前缀）：
       - ./library:/library
-      # 多书库示例（取消注释后在 .env 中设置 MOYU_LOCAL_ROOTS=漫画库=/comics,文档库=/docs）：
-      # - /path/to/comics:/comics
-      # - /path/to/docs:/docs:ro
+      # 示例：
+      # - /vol1/admin_books:/library/admin
+      # - /vol1/alice_books:/library/alice
+      # - /vol2/public_books:/library/shared:ro
+      # 若你已把管理员书库直接挂到了 /library，其他用户默认会被 MOYU_DEFAULT_USER_LOCAL_ROOTS=none 拦截，不会看到你的书库。
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       MOYU_HOST: "0.0.0.0"
       MOYU_PORT: "8443"
       MOYU_STATE_DIR: /var/lib/moyu
       MOYU_LOCAL_ROOTS: ${MOYU_LOCAL_ROOTS:-/library}
+      MOYU_DEFAULT_USER_LOCAL_ROOTS: ${MOYU_DEFAULT_USER_LOCAL_ROOTS:-none}
       MOYU_OFFICE_SOCKET: /run/moyu-office/convert
       MOYU_ADMIN_PASSWORD: ${MOYU_ADMIN_PASSWORD:-}
       MOYU_ALLOWED_CLIENT_NETS: ${MOYU_ALLOWED_CLIENT_NETS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8}

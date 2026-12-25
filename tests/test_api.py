@@ -478,6 +478,46 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
         alice_info2 = await self._api("/signin", {"name": "alice", "pw": "alice-password-1"})
         self.assertEqual(alice_info2["local_roots"], [])
 
+        # Newly created normal user with empty local_roots gets NO access under default "none"
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        await self._api(
+            "/admin",
+            {"action": "create", "name": "guest", "pw": "guest-password-1", "editor": False},
+        )
+        await self._api("/exit", {})
+        guest_info = await self._api("/signin", {"name": "guest", "pw": "guest-password-1"})
+        self.assertEqual(guest_info["local_roots"], [])
+        await self._api("/connect", {"protocol": "local", "path": str(self.local_root)}, 400)
+
+    async def test_default_user_local_roots_user_template(self) -> None:
+        from moyu.storage import resolve_user_local_roots
+
+        alice_dir = self.local_root / "alice"
+        bob_dir = self.local_root / "bob"
+        shared_dir = self.local_root / "shared"
+        alice_dir.mkdir()
+        bob_dir.mkdir()
+        shared_dir.mkdir()
+
+        cfg = Config(
+            local_roots=(self.local_root,),
+            default_user_local_roots=f"我的书库={self.local_root}/{{user}},公共={shared_dir}",
+        )
+        alice_row = {"name": "alice", "admin": 0, "local_roots": ""}
+        roots, labels = resolve_user_local_roots(alice_row, cfg)
+        self.assertEqual([r.resolve() for r in roots], [alice_dir.resolve(), shared_dir.resolve()])
+        self.assertEqual([lbl for lbl, _ in labels], ["我的书库", "公共"])
+
+        # Admin still gets global root
+        admin_row = {"name": "admin", "admin": 1, "local_roots": ""}
+        admin_roots, _ = resolve_user_local_roots(admin_row, cfg)
+        self.assertEqual(admin_roots, (self.local_root,))
+
+        # Unsafe username rejected cleanly
+        bad_row = {"name": "../etc", "admin": 0, "local_roots": ""}
+        self.assertEqual(resolve_user_local_roots(bad_row, cfg), ((), ()))
+
     async def test_entrypoint_cert_admin_and_cli_reset(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)

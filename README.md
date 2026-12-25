@@ -71,7 +71,11 @@ docker compose up -d
     MOYU_LOCAL_ROOTS=漫画库=/library/comics,文档库=/library/docs
     ```
   - **网页端浏览与新建目录**：选择「本地目录」后点击 **`浏览子目录`** 可逐层进入；有编辑/管理权限的账号可点击 **`＋ 新建目录`** 直接在网页端创建子目录（无需修改 `.env` 或重启容器）。
-  - **多用户目录权限**：管理员可在「管理 → 用户管理」中点击普通账号的 **`目录权限`** 限定其允许访问的子目录（如 `Alice=/library/alice`）；留空则共享全局 `MOYU_LOCAL_ROOTS`。系统始终强制用户目录不得越出全局上限。
+  - **多用户目录权限与安全默认策略**：
+    - 推荐将宿主机各人的独立目录分别挂到 `/library/<用户名>`（`/library` 只是统一挂载前缀，不是管理员目录），公共书库挂到 `/library/shared:ro`。
+    - **`MOYU_DEFAULT_USER_LOCAL_ROOTS` 默认为 `none`**：即使你一开始不小心把管理员自己的书库直接挂到了 `/library`，新建普通用户**默认也无法访问 `/library`**，不会泄露管理员的文件。
+    - 可将 `MOYU_DEFAULT_USER_LOCAL_ROOTS` 设为带 `{user}` 的模板实现全自动隔离（例如 `我的书库=/library/{user},公共书库=/library/shared`），或由管理员在「管理 → 用户管理 → 目录权限」中逐个分配（填 `*` 表示共享全局 `MOYU_LOCAL_ROOTS`）。
+    - 系统始终强制校验普通用户的目录必须位于全局 `MOYU_LOCAL_ROOTS` 范围内。
   - **远程 SMB / WebDAV** 无需挂载任何 Docker 卷，可在网页端直接连接任意数量的不同服务器或共享目录。
 - **忘记管理员密码 / 命令行重置**：
   ```bash

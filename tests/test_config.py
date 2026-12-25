@@ -25,6 +25,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.office_socket, "/run/moyu-office/convert")
         self.assertEqual(cfg.allowed_hosts, ())
         self.assertEqual(cfg.local_roots, ())
+        self.assertEqual(cfg.default_user_local_roots, "none")
         self.assertFalse(cfg.allow_public_webdav)
         self.assertTrue(cfg.webdav_verify_tls)
         self.assertEqual(cfg.translate_model, "gpt-4o-mini")

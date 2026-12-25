@@ -109,6 +109,7 @@ class Config:
     allowed_hosts: tuple[str, ...] = ()
     local_roots: tuple[Path, ...] = ()
     local_root_labels: tuple[tuple[str, Path], ...] = ()
+    default_user_local_roots: str = "none"
     allow_public_webdav: bool = False
     webdav_verify_tls: bool = True
     state_dir: Path = Path("state")
@@ -158,6 +159,9 @@ class Config:
 
         allowed_hosts = _parse_list(src.get("MOYU_ALLOWED_HOSTS"))
         local_roots, local_root_labels = _parse_local_roots(src.get("MOYU_LOCAL_ROOTS"))
+        default_user_local_roots = (
+            src.get("MOYU_DEFAULT_USER_LOCAL_ROOTS", "none").strip() or "none"
+        )
         allow_public_webdav = _parse_bool(src.get("MOYU_ALLOW_PUBLIC_WEBDAV"), False)
         webdav_verify_tls = _parse_bool(src.get("MOYU_WEBDAV_VERIFY_TLS"), True)
 
@@ -190,6 +194,7 @@ class Config:
             allowed_hosts=allowed_hosts,
             local_roots=local_roots,
             local_root_labels=local_root_labels,
+            default_user_local_roots=default_user_local_roots,
             allow_public_webdav=allow_public_webdav,
             webdav_verify_tls=webdav_verify_tls,
             state_dir=state_dir,
