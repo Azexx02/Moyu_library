@@ -153,6 +153,15 @@ class TestSecurityAndPerf(unittest.IsolatedAsyncioTestCase):
             with zipfile.ZipFile(admin_dir / "sample.cbz", "w") as zf:
                 zf.writestr("1.jpg", _make_jpeg("red"))
                 zf.writestr("2.jpg", _make_jpeg("blue"))
+            # Large noisy PNG (>500 KB) to verify adaptive WebP optimization on ?opt=1
+            import os
+            big_im = Image.frombytes("RGB", (900, 900), os.urandom(900 * 900 * 3))
+            big_buf = io.BytesIO()
+            big_im.save(big_buf, "PNG")
+            big_png = big_buf.getvalue()
+            self.assertGreater(len(big_png), 500_000)
+            with zipfile.ZipFile(admin_dir / "big.cbz", "w") as zf:
+                zf.writestr("1.png", big_png)
 
             cfg = Config(
                 host="127.0.0.1",
@@ -197,18 +206,40 @@ class TestSecurityAndPerf(unittest.IsolatedAsyncioTestCase):
                 while books["busy"]:
                     await asyncio.sleep(0.05)
                     books = await (await client.get("/books?start=0", headers=hdrs)).json()
-                bkey = books["items"][0][0]
+                by_name = {item[1]: item[0] for item in books["items"]}
+                bkey = by_name["sample.cbz"]
+                big_key = by_name["big.cbz"]
 
-                # Normal mode image caching + 304
+                # Normal mode image caching + 304 (max-age=86400)
                 im1 = await client.get(f"/image/{bkey}/1", headers=hdrs)
                 self.assertEqual(im1.status, 200)
-                self.assertEqual(im1.headers.get("Cache-Control"), "private, max-age=300")
+                self.assertEqual(im1.headers.get("Cache-Control"), "private, max-age=86400")
                 im_etag = im1.headers.get("ETag", "")
                 self.assertTrue(im_etag)
                 im2 = await client.get(
                     f"/image/{bkey}/1", headers={**hdrs, "If-None-Match": im_etag}
                 )
                 self.assertEqual(im2.status, 304)
+
+                # Adaptive WebP optimization on ?opt=1; original/download stay lossless PNG
+                im_opt = await client.get(f"/image/{big_key}/1?opt=1", headers=hdrs)
+                self.assertEqual(im_opt.status, 200)
+                opt_bytes = await im_opt.read()
+                self.assertEqual(im_opt.headers.get("Content-Type"), "image/webp")
+                self.assertLess(len(opt_bytes), len(big_png))
+                im_orig = await client.get(f"/image/{big_key}/1", headers=hdrs)
+                self.assertEqual(im_orig.headers.get("Content-Type"), "image/png")
+                self.assertEqual(await im_orig.read(), big_png)
+                im_dl = await client.get(f"/image/{big_key}/1?download=1", headers=hdrs)
+                self.assertEqual(im_dl.headers.get("Content-Type"), "image/png")
+                self.assertEqual(await im_dl.read(), big_png)
+
+                # Cover thumbnail (/thumb/{key}/0) writes persistent disk cache in normal mode
+                cov_norm = await client.get(f"/thumb/{bkey}/0", headers=hdrs)
+                self.assertEqual(cov_norm.status, 200)
+                self.assertEqual(cov_norm.headers.get("Cache-Control"), "private, max-age=86400")
+                disk_dir = folder / "thumb_cache"
+                self.assertTrue(any(disk_dir.glob(f"{bkey}.*")))
 
                 # Single-flight thumbnail deduplication: 4 concurrent requests render only once
                 calls = 0
@@ -225,9 +256,28 @@ class TestSecurityAndPerf(unittest.IsolatedAsyncioTestCase):
                     )
                 self.assertTrue(all(r.status == 200 for r in resps))
                 self.assertEqual(calls, 1)
-                self.assertEqual(resps[0].headers.get("Cache-Control"), "private, max-age=300")
+                self.assertEqual(resps[0].headers.get("Cache-Control"), "private, max-age=86400")
 
-                # Independent space login MUST return Cache-Control: no-store
+                # Single-flight page image deduplication: 4 concurrent requests read only once
+                img_calls = 0
+                from moyu.library import Library as LibCls
+                orig_read_page = LibCls.read_page_bytes
+
+                def counting_read_page(self_lib, book_entry, pg_idx):
+                    nonlocal img_calls
+                    img_calls += 1
+                    return orig_read_page(self_lib, book_entry, pg_idx)
+
+                with mock.patch.object(
+                    LibCls, "read_page_bytes", side_effect=counting_read_page, autospec=True
+                ):
+                    img_resps = await asyncio.gather(
+                        *(client.get(f"/image/{bkey}/2", headers=hdrs) for _ in range(4))
+                    )
+                self.assertTrue(all(r.status == 200 for r in img_resps))
+                self.assertEqual(img_calls, 1)
+
+                # Independent space login MUST return Cache-Control: no-store and NEVER write disk cache
                 await client.post(
                     "/private-password",
                     headers=hdrs,
@@ -243,12 +293,20 @@ class TestSecurityAndPerf(unittest.IsolatedAsyncioTestCase):
                 await client.post(
                     "/connect", headers=hdrs_p, json={"library_id": "env:admin-home"}
                 )
+                books_p = await (await client.get("/books?start=0", headers=hdrs_p)).json()
+                while books_p["busy"]:
+                    await asyncio.sleep(0.05)
+                    books_p = await (await client.get("/books?start=0", headers=hdrs_p)).json()
                 imp = await client.get(f"/image/{bkey}/1", headers=hdrs_p)
                 self.assertEqual(imp.status, 200)
                 self.assertEqual(imp.headers.get("Cache-Control"), "no-store")
                 thp = await client.get(f"/thumb/{bkey}/1", headers=hdrs_p)
                 self.assertEqual(thp.status, 200)
                 self.assertEqual(thp.headers.get("Cache-Control"), "no-store")
+                cov_priv = await client.get(f"/thumb/{big_key}/0", headers=hdrs_p)
+                self.assertEqual(cov_priv.status, 200)
+                self.assertEqual(cov_priv.headers.get("Cache-Control"), "no-store")
+                self.assertFalse(any(disk_dir.glob(f"{big_key}.*")))
             finally:
                 await client.close()
 
@@ -270,6 +328,85 @@ class TestSecurityAndPerf(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(comp.source_errors, [])
             finally:
                 comp.disconnect()
+
+    def test_webdav_single_flight_archive_download(self) -> None:
+        import concurrent.futures
+        import threading
+        import time as _time
+        from moyu.storage import WebDAVBackend
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("1.jpg", _make_jpeg("green"))
+        zip_bytes = buf.getvalue()
+
+        backend = WebDAVBackend("http://127.0.0.1:18080/dav/", "", "")
+        read_calls = 0
+        lock = threading.Lock()
+
+        def fake_read(_path: str, _max_bytes: int) -> bytes:
+            nonlocal read_calls
+            _time.sleep(0.05)
+            with lock:
+                read_calls += 1
+            return zip_bytes
+
+        def worker() -> list[str]:
+            with backend.open_archive_handle("http://127.0.0.1:18080/dav/a.cbz", 10_000_000) as h:
+                return h.list_files()
+
+        try:
+            with mock.patch.object(backend, "read_bytes", side_effect=fake_read):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                    results = list(ex.map(lambda _: worker(), range(4)))
+            self.assertEqual(read_calls, 1)
+            self.assertEqual(results, [["1.jpg"]] * 4)
+        finally:
+            backend.close()
+
+    def test_extracted_archive_cache_single_flight_and_safety(self) -> None:
+        import concurrent.futures
+        import threading
+        import time as _time
+        from moyu.archives import ExtractedArchiveCache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            arc_file = Path(tmp) / "solid.cb7"
+            arc_file.write_bytes(b"fake-7z")
+            cache = ExtractedArchiveCache(max_entries=2)
+            extract_calls = 0
+            lock = threading.Lock()
+
+            def fake_run(cmd, **_kwargs):
+                nonlocal extract_calls
+                with lock:
+                    extract_calls += 1
+                _time.sleep(0.05)
+                out_arg = next(a for a in cmd if a.startswith("-o"))
+                dest = Path(out_arg[2:])
+                (dest / "001.jpg").write_bytes(b"page1")
+                (dest / "002.jpg").write_bytes(b"page2")
+                return mock.Mock(returncode=0)
+
+            try:
+                with (
+                    mock.patch("moyu.archives.find_archive_tool", return_value=("7z", "/usr/bin/7z")),
+                    mock.patch("moyu.archives.subprocess.run", side_effect=fake_run),
+                ):
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                        pages = list(
+                            ex.map(
+                                lambda p: cache.read_member(arc_file, p, 1_000_000, 10_000_000),
+                                ["001.jpg", "002.jpg", "001.jpg", "002.jpg"],
+                            )
+                        )
+                    self.assertEqual(extract_calls, 1)
+                    self.assertEqual(pages, [b"page1", b"page2", b"page1", b"page2"])
+
+                    with self.assertRaises(ValueError):
+                        cache.read_member(arc_file, "../escape.jpg", 1_000_000, 10_000_000)
+            finally:
+                cache.clear()
 
 
 if __name__ == "__main__":

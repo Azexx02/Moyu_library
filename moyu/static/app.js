@@ -30,6 +30,24 @@ let transStatusTimer = null;
 let autoTransTimer = null;
 let autoTransGen = 0;
 const translatingKeys = new Set();
+const preloadPool = new Map();
+
+function thumbCoverUrl(key) {
+  return "/thumb/" + key + "/0";
+}
+
+function bindCoverImg(img, key) {
+  img.decoding = "async";
+  img.onerror = () => {
+    img.onerror = null;
+    img.src = "/image/" + key + "/0";
+  };
+  img.src = thumbCoverUrl(key);
+}
+
+function pageImgUrl(key, pageNum) {
+  return "/image/" + key + "/" + pageNum + (opts.imgQuality === "orig" ? "" : "?opt=1");
+}
 
 function cancelAutoTranslateQueue() {
   if (autoTransTimer) {
@@ -284,6 +302,7 @@ function offline() {
   autoTranslate = false;
   cancelAutoTranslateQueue();
   translatingKeys.clear();
+  preloadPool.clear();
   setTransStatus("");
   $("transPanel").hidden = true;
   if (me) {
@@ -925,7 +944,7 @@ function draw() {
       const wrap = make("div", "contCover");
       const rimg = new Image();
       rimg.loading = "lazy";
-      rimg.src = "/image/" + rb[0] + "/0";
+      bindCoverImg(rimg, rb[0]);
       rimg.alt = rm.title;
       const track = make("div", "progressTrack");
       const fill = make("div", "progressFill" + (posNum >= rb[2] ? " done" : ""));
@@ -1141,7 +1160,7 @@ function draw() {
       const img = new Image();
       img.loading = "lazy";
       img.alt = "封面";
-      img.src = "/image/" + key + "/0";
+      bindCoverImg(img, key);
       cover.append(img);
       cover.onclick = () => (batchMode ? card.querySelector(".batchCheck")?.click() : openBook(b));
       coverWrap.append(cover);
@@ -1226,7 +1245,7 @@ function draw() {
     const img = new Image();
     img.loading = "lazy";
     img.alt = "封面";
-    img.src = "/image/" + key + "/0";
+    bindCoverImg(img, key);
     cover.append(img);
     cover.onclick = () => (batchMode ? card.querySelector(".batchCheck")?.click() : openBook(b));
 
@@ -1369,7 +1388,7 @@ function showDetail(b) {
   history.pushState({ detail: true }, "", "#details");
   $("browse").hidden = true;
   $("details").hidden = false;
-  $("detailCover").src = "/image/" + b[0] + "/0";
+  bindCoverImg($("detailCover"), b[0]);
   paintDetail();
   thumbnails($("strip"), b);
   window.scrollTo(0, 0);
@@ -1680,14 +1699,15 @@ function applyTranslationToWrap(wrap, key, pageNum) {
   if (entryData.mode === "image" && entryData.image) {
     layer.hidden = true;
     layer.replaceChildren();
-    const targetSrc = showTranslation ? entryData.image : "/image/" + key + "/" + pageNum;
+    const targetSrc = showTranslation ? entryData.image : pageImgUrl(key, pageNum);
     if (img.src !== targetSrc) img.src = targetSrc;
     img.classList.toggle("translatedImg", showTranslation);
     return;
   }
 
-  const origSrc = "/image/" + key + "/" + pageNum;
-  if (!img.getAttribute("src")?.startsWith(origSrc)) img.src = origSrc;
+  const origSrc = pageImgUrl(key, pageNum);
+  const baseSrc = "/image/" + key + "/" + pageNum;
+  if (!img.getAttribute("src")?.startsWith(baseSrc)) img.src = origSrc;
   img.classList.remove("translatedImg");
   layer.replaceChildren();
   const blocks = entryData.blocks || [];
@@ -1904,10 +1924,23 @@ $("transOpacity").oninput = () => {
   }
 };
 
-function preloadAround(key, total, currentEnd) {
-  for (let i = currentEnd + 1; i <= Math.min(total, currentEnd + 3); i++) {
+function preloadAround(key, total, currentStart, currentEnd) {
+  const targets = [];
+  for (let i = currentEnd + 1; i <= Math.min(total, currentEnd + 5); i++) {
+    targets.push(i);
+  }
+  if (currentStart > 1) targets.push(currentStart - 1);
+  for (const i of targets) {
+    const url = pageImgUrl(key, i);
+    if (preloadPool.has(url)) continue;
     const pre = new Image();
-    pre.src = "/image/" + key + "/" + i;
+    pre.decoding = "async";
+    pre.src = url;
+    preloadPool.set(url, pre);
+    if (preloadPool.size > 18) {
+      const oldest = preloadPool.keys().next().value;
+      preloadPool.delete(oldest);
+    }
   }
 }
 
@@ -2038,6 +2071,7 @@ function applyDisplaySettings() {
   $("zoomRange").value = String(zoom);
   $("transOpacity").value = String(op);
   $("transModeSelect").value = getTransMode();
+  if ($("imgQuality")) $("imgQuality").value = opts.imgQuality === "orig" ? "orig" : "fast";
   $("stage").style.setProperty("--reader-bright", String(br / 100));
   $("stage").style.setProperty("--reader-warm", String(warm / 100));
   $("stage").style.setProperty("--reader-zoom", String(zoom));
@@ -2084,6 +2118,14 @@ $("zoomRange").oninput = () => {
   store.opts = JSON.stringify(opts);
   applyDisplaySettings();
 };
+if ($("imgQuality")) {
+  $("imgQuality").onchange = () => {
+    opts.imgQuality = $("imgQuality").value === "orig" ? "orig" : "fast";
+    store.opts = JSON.stringify(opts);
+    preloadPool.clear();
+    if (book) show(page);
+  };
+}
 $("autoTurn").onchange = startAutoTurn;
 $("resetDisplay").onclick = () => {
   opts.bright = 100;
@@ -2149,6 +2191,7 @@ function closeBook() {
   autoTranslate = false;
   cancelAutoTranslateQueue();
   translatingKeys.clear();
+  preloadPool.clear();
   setTransStatus("");
   $("transPanel").hidden = true;
   book = null;
@@ -2196,8 +2239,8 @@ function showWebtoon(n) {
     img.loading = "lazy";
     img.decoding = "async";
     img.alt = "第 " + i + " 页";
-    img.dataset.src = "/image/" + key + "/" + i;
-    if (Math.abs(i - page) <= 3) img.src = img.dataset.src;
+    img.dataset.src = pageImgUrl(key, i);
+    if (Math.abs(i - page) <= 4) img.src = img.dataset.src;
     const layer = make("div", "transLayer");
     wrap.append(img, layer);
     if (pageTranslations.has(transKey(key, i))) {
@@ -2267,7 +2310,6 @@ function show(n) {
     img.onload = () => {
       if (container.contains(wrap) && i === page) {
         saveProgress(key, page);
-        preloadAround(key, total, end);
       }
     };
     img.onerror = () => {
@@ -2281,13 +2323,14 @@ function show(n) {
       };
       wrap.replaceChildren(retry);
     };
-    img.src = "/image/" + key + "/" + i;
+    img.src = pageImgUrl(key, i);
     wrap.append(img, layer);
     if (pageTranslations.has(transKey(key, i))) {
       applyTranslationToWrap(wrap, key, i);
     }
     container.append(wrap);
   }
+  preloadAround(key, total, page, end);
   updateBookmarkButton();
   updateTransButtons();
   ensureAutoTranslateForVisible();

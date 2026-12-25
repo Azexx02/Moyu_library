@@ -156,7 +156,11 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
 
         thumb_resp = await self.client.get(f"/thumb/{book_item[0]}/1", headers=self.headers)
         self.assertEqual(thumb_resp.status, 200)
-        self.assertTrue((await thumb_resp.read()).startswith(b"\xff\xd8"))
+        thumb_bytes = await thumb_resp.read()
+        self.assertTrue(
+            thumb_bytes.startswith(b"\xff\xd8")
+            or (thumb_bytes.startswith(b"RIFF") and thumb_bytes[8:12] == b"WEBP")
+        )
 
         pdf_doc = pymupdf.open()
         pdf_doc.new_page()

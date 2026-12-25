@@ -373,7 +373,11 @@ class Library:
 
         if book.kind == "archive":
             with self.backend.open_archive_handle(book.path, self.max_archive_bytes) as arc:
-                return arc.read_member(target, self.max_image_bytes)
+                if index == 0:
+                    return arc.read_member(target, self.max_image_bytes)
+                return arc.read_member_fast(
+                    target, self.max_image_bytes, self.max_archive_bytes
+                )
 
         return self.backend.read_bytes(
             self.backend.join(book.path, target), self.max_image_bytes

@@ -10,17 +10,22 @@ import posixpath
 import threading
 import urllib.parse
 import zipfile
+from collections import OrderedDict
 from typing import Any
 
 import pymupdf as pdf
 from aiohttp import web
 from lxml import etree as ET
+from PIL import Image, features
 
 from moyu.accounts import AccountService, fail
 from moyu.config import Config
 from moyu.convert import office
 from moyu.library import Library, detect_image_mime
 from moyu.storage import backup_name_pattern
+
+_PDF_HAS_WEBP = bool(features.check("webp"))
+_PDF_PAGE_CACHE_MAX = 40
 
 logger = logging.getLogger("moyu.documents")
 
@@ -448,6 +453,7 @@ class DocumentService:
         self.config = config
         self.lock = asyncio.Lock()
         self.render_lock = threading.Lock()
+        self._pdf_page_cache: OrderedDict[tuple[int, str, int], tuple[bytes, str]] = OrderedDict()
 
     def _is_blocked_private(self, request: web.Request, key: str) -> bool:
         if request["a"].get("private_mode"):
@@ -623,10 +629,49 @@ class DocumentService:
                         get_pdf_annotations, preview_raw, page_index, self.render_lock
                     )
                     return web.json_response({"notes": notes})
-                png = await asyncio.to_thread(
-                    render_pdf_page, preview_raw, page_index, self.render_lock
+                ck = (id(lib), key, page_index)
+                cached = self._pdf_page_cache.get(ck)
+                if cached is not None:
+                    self._pdf_page_cache.move_to_end(ck)
+                    body, mime = cached
+                else:
+                    def _render_and_opt() -> tuple[bytes, str]:
+                        png = render_pdf_page(preview_raw, page_index, self.render_lock)
+                        if _PDF_HAS_WEBP:
+                            try:
+                                with Image.open(io.BytesIO(png)) as im:
+                                    buf = io.BytesIO()
+                                    im.convert("RGB").save(buf, "WEBP", quality=85, method=2)
+                                    out = buf.getvalue()
+                                    if len(out) < len(png):
+                                        return out, "image/webp"
+                            except Exception:
+                                pass
+                        return png, "image/png"
+
+                    body, mime = await asyncio.to_thread(_render_and_opt)
+                    self._pdf_page_cache[ck] = (body, mime)
+                    self._pdf_page_cache.move_to_end(ck)
+                    while len(self._pdf_page_cache) > _PDF_PAGE_CACHE_MAX:
+                        self._pdf_page_cache.popitem(last=False)
+
+                if request["a"].get("private_mode"):
+                    return web.Response(
+                        body=body,
+                        content_type=mime,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                etag = f'W/"p-{key}-{page_index}-{len(body)}"'
+                if request.headers.get("If-None-Match") == etag:
+                    return web.Response(
+                        status=304,
+                        headers={"ETag": etag, "Cache-Control": "private, max-age=3600"},
+                    )
+                return web.Response(
+                    body=body,
+                    content_type=mime,
+                    headers={"ETag": etag, "Cache-Control": "private, max-age=3600"},
                 )
-                return web.Response(body=png, content_type="image/png")
 
             async with self.lock:
                 raw = await asyncio.to_thread(
@@ -640,6 +685,9 @@ class DocumentService:
                     socket_path,
                     self.config.max_txt_bytes,
                 )
+                lib_id = id(lib)
+                for old_ck in [k for k in self._pdf_page_cache if k[0] == lib_id and k[1] != key]:
+                    self._pdf_page_cache.pop(old_ck, None)
                 lib.preview = (key, preview)
                 return web.json_response(meta)
         except IndexError:

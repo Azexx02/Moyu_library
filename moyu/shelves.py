@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import re
 import time
 from collections import OrderedDict
+from pathlib import Path
 from typing import Any
 
 from aiohttp import web
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, features
 
 from moyu.accounts import fail
 from moyu.db import Database
@@ -23,21 +25,38 @@ MAX_SHELVES = 128
 MAX_TAGS = 20
 MAX_TAG_LEN = 24
 MAX_BATCH_KEYS = 500
-THUMB_CACHE_SIZE = 120
+THUMB_CACHE_SIZE = 400
+THUMB_COVER_SIZE = (420, 600)
 THUMB_SIZE = (320, 450)
-THUMB_QUALITY = 81
+THUMB_QUALITY = 80
+DISK_THUMB_MAX_FILES = 2000
+
+_HAS_WEBP = bool(features.check("webp"))
+_THUMB_EXT = "webp" if _HAS_WEBP else "jpg"
+_THUMB_MIME = "image/webp" if _HAS_WEBP else "image/jpeg"
+_SAFE_BOOK_KEY_RE = re.compile(r"^[a-f0-9]{16,64}$")
 
 
 def _resize_image(lib: Library, book: BookEntry, page: int) -> bytes:
-    raw = lib.read_page_bytes(book, page)
+    try:
+        raw = lib.read_page_bytes(book, page)
+    except Exception:
+        if page == 0:
+            raw = lib.read_page_bytes(book, 1)
+        else:
+            raise
+    target_size = THUMB_COVER_SIZE if page == 0 else THUMB_SIZE
     with Image.open(io.BytesIO(raw)) as im:
         if im.width * im.height > 45_000_000:
             raise ValueError("图片像素过大。")
-        im.thumbnail(THUMB_SIZE)
+        im = ImageOps.exif_transpose(im)
+        im.thumbnail(target_size)
         buf = io.BytesIO()
-        ImageOps.exif_transpose(im).convert("RGB").save(
-            buf, "JPEG", quality=THUMB_QUALITY
-        )
+        rgb = im.convert("RGB")
+        if _HAS_WEBP:
+            rgb.save(buf, "WEBP", quality=THUMB_QUALITY, method=2)
+        else:
+            rgb.save(buf, "JPEG", quality=THUMB_QUALITY)
         return buf.getvalue()
 
 
@@ -83,8 +102,49 @@ class ShelfService:
 
     def __init__(self, db: Database) -> None:
         self.db = db
-        self.workers = asyncio.Semaphore(4)
+        self.workers = asyncio.Semaphore(6)
         self._inflight_thumbs: dict[tuple[int, str, int], asyncio.Future[bytes]] = {}
+        self._disk_thumb_dir: Path | None = (
+            db.state_dir / "thumb_cache" if hasattr(db, "state_dir") else None
+        )
+
+    def _disk_thumb_path(self, key: str, page: int) -> Path | None:
+        if page != 0 or self._disk_thumb_dir is None:
+            return None
+        if not _SAFE_BOOK_KEY_RE.fullmatch(key):
+            return None
+        return self._disk_thumb_dir / f"{key}.{_THUMB_EXT}"
+
+    def _read_disk_thumb(self, key: str, page: int) -> bytes | None:
+        p = self._disk_thumb_path(key, page)
+        if p is None:
+            return None
+        try:
+            if p.is_file():
+                return p.read_bytes()
+        except OSError:
+            pass
+        return None
+
+    def _write_disk_thumb(self, key: str, page: int, data: bytes) -> None:
+        p = self._disk_thumb_path(key, page)
+        if p is None or self._disk_thumb_dir is None:
+            return
+        try:
+            self._disk_thumb_dir.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, p)
+            files = [
+                f for f in self._disk_thumb_dir.iterdir()
+                if f.is_file() and not f.name.startswith(".")
+            ]
+            if len(files) > DISK_THUMB_MAX_FILES:
+                files.sort(key=lambda f: f.stat().st_mtime)
+                for old_f in files[:200]:
+                    old_f.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def names(self, owner: str, include_private: bool = False) -> list[str]:
         if include_private:
@@ -649,7 +709,7 @@ class ShelfService:
             raise web.HTTPNotFound()
         page = int(request.match_info["page"])
         book = lib.books.get(key)
-        if book is None or not 1 <= page <= len(book.files):
+        if book is None or not 0 <= page <= len(book.files):
             raise web.HTTPNotFound()
 
         if not hasattr(lib, "thumbs"):
@@ -657,11 +717,26 @@ class ShelfService:
         cache = lib.thumbs
         cache_key = (key, page)
         private_mode = bool(request["a"].get("private_mode"))
+        is_priv_item = bool(
+            private_mode
+            or request["a"].get("lib_private")
+            or lib.is_key_private(key)
+            or self.is_item_private(request["u"]["name"], key)
+        )
 
         data = cache.get(cache_key)
         if data is not None:
             cache.move_to_end(cache_key)
-        else:
+        elif not is_priv_item and page == 0:
+            disk_data = await asyncio.to_thread(self._read_disk_thumb, key, page)
+            if disk_data is not None:
+                cache[cache_key] = disk_data
+                cache.move_to_end(cache_key)
+                if len(cache) > THUMB_CACHE_SIZE:
+                    cache.popitem(last=False)
+                data = disk_data
+
+        if data is None:
             flight_key = (id(lib), key, page)
             fut = self._inflight_thumbs.get(flight_key)
             if fut is None:
@@ -675,6 +750,8 @@ class ShelfService:
                     cache.move_to_end(cache_key)
                     if len(cache) > THUMB_CACHE_SIZE:
                         cache.popitem(last=False)
+                    if not is_priv_item and page == 0:
+                        await asyncio.to_thread(self._write_disk_thumb, key, page, rendered)
                     fut.set_result(rendered)
                 except Exception as exc:
                     if not fut.done():
@@ -690,19 +767,19 @@ class ShelfService:
         if private_mode:
             return web.Response(
                 body=data,
-                content_type="image/jpeg",
+                content_type=_THUMB_MIME,
                 headers={"Cache-Control": "no-store"},
             )
         etag = f'W/"t-{key}-{page}-{len(data)}"'
         if request.headers.get("If-None-Match") == etag:
             return web.Response(
                 status=304,
-                headers={"ETag": etag, "Cache-Control": "private, max-age=300"},
+                headers={"ETag": etag, "Cache-Control": "private, max-age=86400"},
             )
         return web.Response(
             body=data,
-            content_type="image/jpeg",
-            headers={"ETag": etag, "Cache-Control": "private, max-age=300"},
+            content_type=_THUMB_MIME,
+            headers={"ETag": etag, "Cache-Control": "private, max-age=86400"},
         )
 
     async def handle_export(self, request: web.Request) -> web.Response:

@@ -1116,7 +1116,7 @@ class TranslationService:
         if not texts:
             return []
         provider = cfg.mt_provider
-        timeout = aiohttp.ClientTimeout(total=45)
+        timeout = aiohttp.ClientTimeout(total=45 if provider == "openai_text" else 20)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             if provider == "deeplx":
                 url = cfg.mt_base

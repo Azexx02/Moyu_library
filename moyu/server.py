@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import io
 import logging
 import ssl
 import time
 import urllib.parse
+from collections import OrderedDict
 from pathlib import Path
 from typing import AsyncIterator
 
 from aiohttp import web
+from PIL import Image, ImageOps, features
 
 from moyu.accounts import AccountService, fail
 from moyu.archives import ALL_ARCHIVE_EXTS
@@ -25,7 +28,7 @@ from moyu.config import (
 from moyu.db import Database
 from moyu.documents import DocumentService
 from moyu.libraries import LibrarySourceService, effective_user_local_roots
-from moyu.library import DOC_EXTS, CompositeLibrary, Library, configure_smb
+from moyu.library import DOC_EXTS, CompositeLibrary, Library, configure_smb, detect_image_mime
 from moyu.shelves import ShelfService
 from moyu.storage import (
     create_backend,
@@ -37,6 +40,40 @@ from moyu.sysconfig import SystemConfigService
 from moyu.translate import TranslationService
 
 ALLOWED_UPLOAD_EXTS = frozenset(DOC_EXTS + ALL_ARCHIVE_EXTS)
+
+PAGE_CACHE_MAX_BYTES = 64 * 1024 * 1024
+PAGE_CACHE_MAX_ITEM_BYTES = 16 * 1024 * 1024
+OPT_PAGE_MAX_DIM = 2000
+OPT_PAGE_QUALITY = 82
+OPT_PASS_JPEG_BYTES = 450_000
+OPT_PASS_WEBP_BYTES = 600_000
+_HAS_WEBP = bool(features.check("webp"))
+
+
+def _optimize_page_image(data: bytes, mime: str) -> tuple[bytes, str]:
+    if not _HAS_WEBP or mime == "gif":
+        return data, mime
+    if mime in ("webp", "avif") and len(data) <= OPT_PASS_WEBP_BYTES:
+        return data, mime
+    if mime == "jpeg" and len(data) <= OPT_PASS_JPEG_BYTES:
+        return data, mime
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            im = ImageOps.exif_transpose(im)
+            if max(im.width, im.height) > OPT_PAGE_MAX_DIM:
+                im.thumbnail((OPT_PAGE_MAX_DIM, OPT_PAGE_MAX_DIM))
+            has_alpha = im.mode in ("RGBA", "LA") or (
+                im.mode == "P" and "transparency" in im.info
+            )
+            conv = im.convert("RGBA" if has_alpha else "RGB")
+            buf = io.BytesIO()
+            conv.save(buf, "WEBP", quality=OPT_PAGE_QUALITY, method=2)
+            out = buf.getvalue()
+            if len(out) < len(data):
+                return out, "webp"
+    except Exception:
+        pass
+    return data, mime
 
 logger = logging.getLogger("moyu.server")
 
@@ -246,7 +283,17 @@ def create_app(config: Config | None = None) -> web.Application:
     translator = TranslationService(db, cfg)
 
     attempts: dict[str, list[float]] = collections.defaultdict(list)
-    image_limits = asyncio.Semaphore(10)
+    image_limits = asyncio.Semaphore(16)
+    page_cache: OrderedDict[tuple[int, str, int, bool], tuple[bytes, str]] = OrderedDict()
+    page_cache_bytes = 0
+    _inflight_images: dict[tuple[int, str, int, bool], asyncio.Future[tuple[bytes, str]]] = {}
+
+    def _evict_lib_page_cache(lib_id: int) -> None:
+        nonlocal page_cache_bytes
+        for ck in [k for k in page_cache if k[0] == lib_id]:
+            entry = page_cache.pop(ck, None)
+            if entry is not None:
+                page_cache_bytes = max(0, page_cache_bytes - len(entry[0]))
 
     @web.middleware
     async def guard(request: web.Request, handler):
@@ -430,6 +477,7 @@ def create_app(config: Config | None = None) -> web.Application:
                     return fail("请重新登录。", 401)
                 prev_lib = session.pop("lib", None)
                 if prev_lib:
+                    _evict_lib_page_cache(id(prev_lib))
                     asyncio.create_task(asyncio.to_thread(prev_lib.disconnect))
                 session["lib"] = comp_lib
                 session["lib_private"] = only_private
@@ -508,6 +556,7 @@ def create_app(config: Config | None = None) -> web.Application:
                         return fail("请重新登录。", 401)
                     prev_lib = session.pop("lib", None)
                     if prev_lib:
+                        _evict_lib_page_cache(id(prev_lib))
                         asyncio.create_task(asyncio.to_thread(prev_lib.disconnect))
                     session["lib"] = comp_lib
                     session["lib_private"] = is_private_conn
@@ -598,6 +647,7 @@ def create_app(config: Config | None = None) -> web.Application:
 
         prev_lib = session.pop("lib", None)
         if prev_lib:
+            _evict_lib_page_cache(id(prev_lib))
             asyncio.create_task(asyncio.to_thread(prev_lib.disconnect))
         session["lib"] = lib
         session["lib_private"] = is_private_conn
@@ -648,6 +698,7 @@ def create_app(config: Config | None = None) -> web.Application:
         session["lib_shared"] = False
         session["library_id"] = None
         if lib:
+            _evict_lib_page_cache(id(lib))
             asyncio.create_task(asyncio.to_thread(lib.disconnect))
         return accounts.user_info_response(session)
 
@@ -745,6 +796,7 @@ def create_app(config: Config | None = None) -> web.Application:
     async def handle_refresh(request: web.Request) -> web.Response:
         lib = request["lib"]
         if not lib.busy:
+            _evict_lib_page_cache(id(lib))
             if isinstance(lib, CompositeLibrary):
                 lib.busy = True
                 if hasattr(lib, "thumbs"):
@@ -763,6 +815,7 @@ def create_app(config: Config | None = None) -> web.Application:
         return web.json_response({})
 
     async def handle_image(request: web.Request) -> web.Response:
+        nonlocal page_cache_bytes
         lib: Library = request["lib"]
         try:
             key = request.match_info["key"]
@@ -772,31 +825,82 @@ def create_app(config: Config | None = None) -> web.Application:
                 return fail("图片不存在。", 404)
             book = lib.books[key]
             index = int(request.match_info["n"])
-            async with image_limits:
+            is_download = request.query.get("download") == "1" and index > 0
+            opt = (request.query.get("opt") == "1") and not is_download
+            ck = (id(lib), key, index, opt)
+
+            def _read_and_opt() -> tuple[bytes, str]:
                 try:
-                    resp = await asyncio.to_thread(lib.read_page_response, book, index)
+                    raw = lib.read_page_bytes(book, index)
                 except Exception:
                     if index == 0:
-                        resp = await asyncio.to_thread(lib.read_page_response, book, 1)
+                        raw = lib.read_page_bytes(book, 1)
                     else:
                         raise
-            if request.query.get("download") == "1" and index > 0:
-                fname = urllib.parse.quote(book.files[index - 1].split("/")[-1])
-                resp.headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{fname}"
-                resp.headers["Cache-Control"] = "no-store"
-            elif request["a"].get("private_mode"):
-                resp.headers["Cache-Control"] = "no-store"
+                mime = detect_image_mime(raw)
+                if opt:
+                    return _optimize_page_image(raw, mime)
+                return raw, mime
+
+            cached = page_cache.get(ck)
+            if cached is not None:
+                page_cache.move_to_end(ck)
+                body, mime = cached
             else:
-                size = len(resp.body) if isinstance(resp.body, (bytes, bytearray)) else 0
-                etag = f'W/"i-{key}-{index}-{size}"'
-                if request.headers.get("If-None-Match") == etag:
-                    return web.Response(
-                        status=304,
-                        headers={"ETag": etag, "Cache-Control": "private, max-age=300"},
-                    )
-                resp.headers["ETag"] = etag
-                resp.headers["Cache-Control"] = "private, max-age=300"
-            return resp
+                fut = _inflight_images.get(ck)
+                if fut is None:
+                    loop = asyncio.get_running_loop()
+                    fut = loop.create_future()
+                    _inflight_images[ck] = fut
+                    try:
+                        async with image_limits:
+                            result = await asyncio.to_thread(_read_and_opt)
+                        if len(result[0]) <= PAGE_CACHE_MAX_ITEM_BYTES:
+                            prev = page_cache.pop(ck, None)
+                            if prev is not None:
+                                page_cache_bytes = max(0, page_cache_bytes - len(prev[0]))
+                            page_cache[ck] = result
+                            page_cache.move_to_end(ck)
+                            page_cache_bytes += len(result[0])
+                            while page_cache_bytes > PAGE_CACHE_MAX_BYTES and page_cache:
+                                _, evicted = page_cache.popitem(last=False)
+                                page_cache_bytes = max(0, page_cache_bytes - len(evicted[0]))
+                        fut.set_result(result)
+                    except Exception as exc:
+                        if not fut.done():
+                            fut.set_exception(exc)
+                        raise
+                    finally:
+                        _inflight_images.pop(ck, None)
+                body, mime = await asyncio.shield(fut)
+
+            if is_download:
+                fname = urllib.parse.quote(book.files[index - 1].split("/")[-1])
+                return web.Response(
+                    body=body,
+                    content_type=f"image/{mime}",
+                    headers={
+                        "Content-Disposition": f"attachment; filename*=UTF-8''{fname}",
+                        "Cache-Control": "no-store",
+                    },
+                )
+            if request["a"].get("private_mode"):
+                return web.Response(
+                    body=body,
+                    content_type=f"image/{mime}",
+                    headers={"Cache-Control": "no-store"},
+                )
+            etag = f'W/"i-{key}-{index}-{"o" if opt else "r"}-{len(body)}"'
+            if request.headers.get("If-None-Match") == etag:
+                return web.Response(
+                    status=304,
+                    headers={"ETag": etag, "Cache-Control": "private, max-age=86400"},
+                )
+            return web.Response(
+                body=body,
+                content_type=f"image/{mime}",
+                headers={"ETag": etag, "Cache-Control": "private, max-age=86400"},
+            )
         except Exception:
             return fail("图片读取失败", 404)
 
