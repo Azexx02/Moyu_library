@@ -80,6 +80,7 @@
       <div class="kicker" id="protoKicker">NAS &nbsp; / &nbsp; SMB</div>
       <h1>连接书库</h1>
       <p id="protoHint">连接 SMB 共享、本地目录或 WebDAV，阅读漫画（含 ZIP/CBZ）和文档。</p>
+      <div id="quickLibs" hidden></div>
       <div id="protoTabs" role="tablist" aria-label="存储协议">
         <button type="button" data-proto="smb" class="selected">SMB 共享</button>
         <button type="button" data-proto="local">本地目录</button>
@@ -101,7 +102,10 @@
       <div class="checks">
         <label class="check"><input type="checkbox" id="remember" checked>记住连接</label>
         <label class="check" id="savepwLabel"><input type="checkbox" id="savepw">记住密码</label>
+        <label class="check" id="saveLibWrap"><input type="checkbox" id="saveLib">保存为书库</label>
+        <label class="check" id="connectPrivateWrap" hidden><input type="checkbox" id="connectPrivate">以私密模式进入</label>
       </div>
+      <input id="saveLibName" hidden placeholder="书库显示名称（可选，如：我的漫画）" maxlength="40">
       <div id="msg" role="alert"></div>
       <button class="primary" id="submit">连接并打开书架 <span>→</span></button>
       <small>远程密码按账号加密保存，可随时删除记录</small>
@@ -111,6 +115,10 @@
   <section id="library" hidden>
     <div id="browse">
       <aside id="rail">
+        <div id="libSwitchArea" hidden>
+          <div class="railTitle">切换书库</div>
+          <div id="libSwitchList"></div>
+        </div>
         <div class="railTitle">我的书房</div>
         <div id="sections">
           <button data-section="0">漫画</button>
@@ -302,8 +310,38 @@
       <button>保存新密码</button>
     </form>
 
+    <form id="privatePassForm">
+      <h3>独立空间密码</h3>
+      <small>在登录页输入该密码可解锁个人独立空间，与普通密码相互独立且互不显示。</small>
+      <input id="privNormalPw" type="password" autocomplete="current-password" required placeholder="当前普通登录密码" maxlength="256">
+      <input id="privNewPw" type="password" autocomplete="new-password" placeholder="新独立密码（1–256 字符）" maxlength="256">
+      <div class="bar formActions">
+        <button type="button" id="clearPrivPw" class="dangerBtn" hidden>清除独立密码</button>
+        <button type="submit">保存独立密码</button>
+      </div>
+    </form>
+
+    <section id="myLibsArea">
+      <h3>我的书库</h3>
+      <div id="myLibsList"></div>
+      <form id="myLibForm" class="compactForm">
+        <input id="myLibName" required placeholder="书库名称（如：我的书库 / NAS 漫画）" maxlength="40">
+        <select id="myLibProto">
+          <option value="local">本地目录</option>
+          <option value="smb">SMB 共享</option>
+          <option value="webdav">WebDAV</option>
+        </select>
+        <input id="myLibPath" required placeholder="路径或地址" maxlength="500" spellcheck="false">
+        <input id="myLibUser" placeholder="用户名（可选）" maxlength="120" autocomplete="off">
+        <input id="myLibPw" type="password" placeholder="密码（可选，加密保存）" autocomplete="new-password">
+        <label class="check" id="myLibPrivateWrap" hidden><input type="checkbox" id="myLibPrivate">设为私密书库</label>
+        <button type="submit">添加书库</button>
+      </form>
+    </section>
+
     <section id="dataBackupArea">
       <h3>个人数据备份</h3>
+      <label class="check" id="exportPrivateWrap" hidden><input type="checkbox" id="exportPrivate">同时导出私密书库配置与阅读记录</label>
       <div class="bar formActions">
         <button type="button" id="exportProfile">导出 JSON</button>
         <button type="button" id="importProfile">导入 JSON</button>
@@ -324,11 +362,32 @@
         <input type="password" id="initial" autocomplete="new-password" required placeholder="初始密码" maxlength="256">
         <input id="userRoots" placeholder="可选：限定本地目录（留空按默认策略，默认禁止本地访问）" maxlength="500">
         <label class="check" id="allowWrap"><input type="checkbox" id="allow">允许编辑并同步文件</label>
+        <label class="check" id="autoHomeWrap"><input type="checkbox" id="autoHome">自动创建并绑定「我的书库」目录</label>
         <div class="bar formActions">
           <button type="button" id="cancelReset" hidden>取消重置</button>
           <button id="userSubmit">创建普通账号</button>
         </div>
       </form>
+
+      <section id="adminLibsArea">
+        <h3>书库与目录管理</h3>
+        <div id="adminLibsList"></div>
+        <form id="adminLibForm" class="compactForm">
+          <input id="admLibName" required placeholder="书库名称（如：公共漫画 / 张三书库）" maxlength="40">
+          <select id="admLibProto">
+            <option value="local">本地目录</option>
+            <option value="smb">SMB 共享</option>
+            <option value="webdav">WebDAV</option>
+          </select>
+          <input id="admLibPath" required placeholder="容器路径（如 /library/alice）或 SMB/WebDAV 地址" maxlength="500" spellcheck="false">
+          <input id="admLibOwner" placeholder="所属账号（留空表示公共共享）" maxlength="40" autocomplete="off">
+          <input id="admLibAllowed" placeholder="公共授权用户（留空或 * 表示全员，逗号分隔）" maxlength="500" autocomplete="off">
+          <input id="admLibUser" placeholder="SMB/WebDAV 用户名（可选）" maxlength="120" autocomplete="off">
+          <input id="admLibPw" type="password" placeholder="SMB/WebDAV 密码（可选，服务端加密保存）" autocomplete="new-password">
+          <label class="check" id="admLibCreateDirWrap"><input type="checkbox" id="admLibCreateDir" checked>若为本地目录且不存在，同时在容器内创建</label>
+          <button type="submit">登记书库</button>
+        </form>
+      </section>
 
       <h3>漫画内嵌翻译设置</h3>
       <form id="translateForm">

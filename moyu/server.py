@@ -18,6 +18,7 @@ from moyu.archives import ALL_ARCHIVE_EXTS
 from moyu.config import Config, is_ip_allowed, is_loopback, normalize_ip
 from moyu.db import Database
 from moyu.documents import DocumentService
+from moyu.libraries import LibrarySourceService, effective_user_local_roots
 from moyu.library import DOC_EXTS, Library, configure_smb
 from moyu.shelves import ShelfService
 from moyu.storage import (
@@ -25,7 +26,6 @@ from moyu.storage import (
     create_local_subdir,
     detect_protocol,
     list_local_subdirs,
-    resolve_user_local_roots,
 )
 from moyu.translate import TranslationService
 
@@ -38,6 +38,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 CONFIG_KEY = web.AppKey("config", Config)
 DB_KEY = web.AppKey("db", Database)
 ACCOUNTS_KEY = web.AppKey("accounts", AccountService)
+LIBRARY_SOURCES_KEY = web.AppKey("library_sources", LibrarySourceService)
 SHELVES_KEY = web.AppKey("shelves", ShelfService)
 DOCUMENTS_KEY = web.AppKey("documents", DocumentService)
 TRANSLATOR_KEY = web.AppKey("translator", TranslationService)
@@ -54,6 +55,9 @@ NO_LIB_PATHS = frozenset(
         "/admin",
         "/password",
         "/forget",
+        "/private-password",
+        "/libraries",
+        "/libraries/delete",
         "/translate/config",
         "/sessions",
         "/audit",
@@ -107,7 +111,8 @@ def create_app(config: Config | None = None) -> web.Application:
     """Create and configure the Moyu aiohttp web application."""
     cfg = config or Config.from_env()
     db = Database(cfg.state_dir)
-    accounts = AccountService(db, cfg)
+    library_sources = LibrarySourceService(db, cfg)
+    accounts = AccountService(db, cfg, library_sources=library_sources)
     shelves = ShelfService(db)
     documents = DocumentService(accounts, cfg)
     translator = TranslationService(db, cfg)
@@ -178,37 +183,63 @@ def create_app(config: Config | None = None) -> web.Application:
         recent = [t for t in attempts[client_ip] if now - t < 60]
         attempts[client_ip] = recent
         active_libs = sum(1 for a in accounts.logins.values() if a.get("lib"))
-        if len(recent) >= 6 or active_libs >= cfg.max_connections:
+        if active_libs >= cfg.max_connections:
             return fail("连接次数过多，请稍后再试。", 429)
 
         try:
             payload = await request.json()
             if not isinstance(payload, dict):
                 raise ValueError("请求体必须是有效的 JSON 对象。")
-            raw_path = str(payload.get("path", "")).strip()
-            raw_proto = payload.get("protocol")
-            proto = detect_protocol(raw_path, str(raw_proto) if raw_proto else None)
-            user = str(payload.get("user", "")).strip()
-            pw = payload.get("pw", "")
-            if not isinstance(pw, str):
-                raise ValueError("无效的密码格式。")
+            raw_lib_id = str(payload.get("library_id", "")).strip()
+            rate_limit = 30 if raw_lib_id else 6
+            if len(recent) >= rate_limit:
+                return fail("连接次数过多，请稍后再试。", 429)
 
-            # Look up saved password for SMB / WebDAV when omitted
-            eff_local_roots, _ = resolve_user_local_roots(request["u"], cfg)
-            if proto in ("smb", "webdav") and not pw and user:
-                tmp_backend = create_backend(
-                    raw_path,
-                    user,
-                    pw or "placeholder",
-                    cfg,
-                    proto,
-                    allowed_local_roots=eff_local_roots,
+            eff_local_roots, _ = effective_user_local_roots(request["u"], cfg, db)
+            is_private_conn = False
+            connected_lib_id: str | None = None
+            save_lib_after = False
+
+            if raw_lib_id:
+                resolved_lib = library_sources.resolve_for_connect(
+                    request["u"], request["a"], raw_lib_id
                 )
-                saved_pw = accounts.get_saved_password(
-                    request["a"], tmp_backend.root_path, user
+                proto = resolved_lib["protocol"]
+                raw_path = resolved_lib["path"]
+                user = resolved_lib["login"]
+                pw = resolved_lib["pw"]
+                is_private_conn = bool(resolved_lib["is_private"])
+                connected_lib_id = str(resolved_lib["id"])
+                if proto == "local" and resolved_lib.get("allow_assigned_local"):
+                    eff_local_roots = (*eff_local_roots, Path(raw_path))
+            else:
+                raw_path = str(payload.get("path", "")).strip()
+                raw_proto = payload.get("protocol")
+                proto = detect_protocol(raw_path, str(raw_proto) if raw_proto else None)
+                user = str(payload.get("user", "")).strip()
+                pw = payload.get("pw", "")
+                if not isinstance(pw, str):
+                    raise ValueError("无效的密码格式。")
+                is_private_conn = bool(payload.get("private")) and bool(
+                    request["a"].get("private_mode")
                 )
-                tmp_backend.close()
-                pw = saved_pw or ""
+                save_lib_after = bool(payload.get("save_library"))
+
+                # Look up saved password for SMB / WebDAV when omitted
+                if proto in ("smb", "webdav") and not pw and user:
+                    tmp_backend = create_backend(
+                        raw_path,
+                        user,
+                        pw or "placeholder",
+                        cfg,
+                        proto,
+                        allowed_local_roots=eff_local_roots,
+                    )
+                    saved_pw = accounts.get_saved_password(
+                        request["a"], tmp_backend.root_path, user
+                    )
+                    tmp_backend.close()
+                    pw = saved_pw or ""
 
             backend = create_backend(
                 raw_path,
@@ -249,21 +280,57 @@ def create_app(config: Config | None = None) -> web.Application:
             await asyncio.to_thread(lib.disconnect)
             return fail("请重新登录。", 401)
 
-        await handle_logout(request)
+        prev_lib = session.pop("lib", None)
+        if prev_lib:
+            asyncio.create_task(asyncio.to_thread(prev_lib.disconnect))
         session["lib"] = lib
-        if payload.get("history") or payload.get("save"):
+        session["lib_private"] = is_private_conn
+        session["library_id"] = connected_lib_id
+
+        if save_lib_after and not raw_lib_id:
+            lib_name = (
+                str(payload.get("library_name", "")).strip()
+                or lib.display_name
+                or backend.root_path
+            )[:40]
+            try:
+                saved = library_sources.create_library(
+                    request["u"],
+                    session,
+                    {
+                        "name": lib_name,
+                        "protocol": proto,
+                        "path": backend.root_path,
+                        "login": user,
+                        "pw": pw if payload.get("save") else "",
+                        "owner": request["u"]["name"],
+                        "is_private": is_private_conn,
+                    },
+                )
+                session["library_id"] = saved["id"]
+            except (ValueError, PermissionError):
+                pass
+        elif not raw_lib_id and (payload.get("history") or payload.get("save")):
             save_pw = bool(payload.get("save")) and proto != "local" and bool(pw)
             accounts.remember_connection(
-                session, backend.root_path, user, pw, save_pw
+                session,
+                backend.root_path,
+                user,
+                pw,
+                save_pw,
+                is_private=is_private_conn,
             )
         lib.task = asyncio.create_task(lib.scan(first))
         return accounts.user_info_response(session)
 
     async def handle_logout(request: web.Request) -> web.Response:
-        lib = request["a"].pop("lib", None)
+        session = request["a"]
+        lib = session.pop("lib", None)
+        session["lib_private"] = False
+        session["library_id"] = None
         if lib:
             asyncio.create_task(asyncio.to_thread(lib.disconnect))
-        return accounts.user_info_response(request["a"])
+        return accounts.user_info_response(session)
 
     async def handle_books(request: web.Request) -> web.Response:
         lib: Library = request["lib"]
@@ -272,6 +339,9 @@ def create_app(config: Config | None = None) -> web.Application:
         except ValueError:
             return fail("无效的分页参数。", 400)
         owner = request["u"]["name"]
+        include_private = bool(
+            request["a"].get("private_mode") and request["a"].get("lib_private")
+        )
         batch = lib.items[start:]
         parsed_slice = {
             item[0]: lib.parsed[item[0]]
@@ -281,14 +351,20 @@ def create_app(config: Config | None = None) -> web.Application:
         return web.json_response(
             {
                 "items": batch,
-                "shelves": shelves.names(owner),
-                "meta": shelves.lookup(owner, batch),
+                "shelves": shelves.names(owner, include_private=include_private),
+                "meta": shelves.lookup(owner, batch, include_private=include_private),
                 "parsed": parsed_slice,
-                "progress": shelves.get_progress(owner) if start == 0 else {},
+                "progress": (
+                    shelves.get_progress(owner, include_private=include_private)
+                    if start == 0
+                    else {}
+                ),
                 "busy": lib.busy,
                 "errors": lib.errors,
                 "folder": lib.display_name,
                 "protocol": lib.protocol,
+                "lib_private": include_private,
+                "library_id": request["a"].get("library_id"),
                 "translate_enabled": translator.get_effective_config().enabled,
             }
         )
@@ -404,7 +480,7 @@ def create_app(config: Config | None = None) -> web.Application:
                 request["u"]["name"],
                 request.get("client_ip", ""),
                 "file_uploaded",
-                filename,
+                "" if request["a"].get("lib_private") else filename,
             )
             if not lib.busy:
                 lib.busy = True
@@ -424,7 +500,7 @@ def create_app(config: Config | None = None) -> web.Application:
             return fail("上传失败，请检查存储写入权限。", 422)
 
     async def handle_local_browse(request: web.Request) -> web.Response:
-        eff_roots, _ = resolve_user_local_roots(request["u"], cfg)
+        eff_roots, _ = effective_user_local_roots(request["u"], cfg, db)
         if not eff_roots:
             return fail("当前账号没有可用的本地目录权限。", 403)
         raw_path = request.query.get("path", "").strip()
@@ -443,7 +519,7 @@ def create_app(config: Config | None = None) -> web.Application:
     async def handle_local_mkdir(request: web.Request) -> web.Response:
         if not (request["u"]["admin"] or request["u"]["editor"]):
             return fail("此账号没有新建目录权限。", 403)
-        eff_roots, _ = resolve_user_local_roots(request["u"], cfg)
+        eff_roots, _ = effective_user_local_roots(request["u"], cfg, db)
         if not eff_roots:
             return fail("当前账号没有可用的本地目录权限。", 403)
         try:
@@ -459,7 +535,7 @@ def create_app(config: Config | None = None) -> web.Application:
                 request["u"]["name"],
                 request.get("client_ip", ""),
                 "local_mkdir",
-                str(created),
+                "" if request["a"].get("lib_private") else str(created),
             )
             return web.json_response({"ok": True, "path": str(created), "name": created.name})
         except FileExistsError:
@@ -507,6 +583,7 @@ def create_app(config: Config | None = None) -> web.Application:
     app[CONFIG_KEY] = cfg
     app[DB_KEY] = db
     app[ACCOUNTS_KEY] = accounts
+    app[LIBRARY_SOURCES_KEY] = library_sources
     app[SHELVES_KEY] = shelves
     app[DOCUMENTS_KEY] = documents
     app[TRANSLATOR_KEY] = translator
@@ -537,6 +614,10 @@ def create_app(config: Config | None = None) -> web.Application:
             web.get("/audit", accounts.handle_audit),
             web.get("/profile/export", shelves.handle_export),
             web.post("/profile/import", shelves.handle_import),
+            web.get("/libraries", library_sources.handle_list),
+            web.post("/libraries", library_sources.handle_create),
+            web.post("/libraries/delete", library_sources.handle_delete),
+            web.post("/private-password", accounts.handle_private_password),
             web.get("/local/browse", handle_local_browse),
             web.post("/local/mkdir", handle_local_mkdir),
             web.get("/download/{kind}/{key}", handle_download),

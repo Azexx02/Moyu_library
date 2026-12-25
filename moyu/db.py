@@ -15,7 +15,11 @@ CREATE TABLE IF NOT EXISTS users(
     admin INTEGER,
     editor INTEGER,
     active INTEGER,
-    local_roots TEXT DEFAULT ''
+    local_roots TEXT DEFAULT '',
+    private_salt BLOB DEFAULT NULL,
+    private_verifier BLOB DEFAULT NULL,
+    normal_key_by_pw BLOB DEFAULT NULL,
+    normal_key_by_priv BLOB DEFAULT NULL
 );
 CREATE TABLE IF NOT EXISTS history(
     owner TEXT,
@@ -23,11 +27,13 @@ CREATE TABLE IF NOT EXISTS history(
     login TEXT,
     pw BLOB,
     stamp REAL,
+    is_private INTEGER DEFAULT 0,
     PRIMARY KEY(owner, path, login)
 );
 CREATE TABLE IF NOT EXISTS shelves(
     owner TEXT,
     name TEXT,
+    is_private INTEGER DEFAULT 0,
     PRIMARY KEY(owner, name)
 );
 CREATE TABLE IF NOT EXISTS catalog(
@@ -40,6 +46,7 @@ CREATE TABLE IF NOT EXISTS catalog(
     title TEXT DEFAULT '',
     lang TEXT DEFAULT '',
     favorite INTEGER DEFAULT 0,
+    is_private INTEGER DEFAULT 0,
     PRIMARY KEY(owner, book)
 );
 CREATE TABLE IF NOT EXISTS bookmarks(
@@ -48,6 +55,7 @@ CREATE TABLE IF NOT EXISTS bookmarks(
     page INTEGER,
     note TEXT DEFAULT '',
     stamp REAL,
+    is_private INTEGER DEFAULT 0,
     PRIMARY KEY(owner, book, page)
 );
 CREATE TABLE IF NOT EXISTS progress(
@@ -55,7 +63,22 @@ CREATE TABLE IF NOT EXISTS progress(
     item TEXT,
     page INTEGER,
     stamp REAL,
+    is_private INTEGER DEFAULT 0,
     PRIMARY KEY(owner, item)
+);
+CREATE TABLE IF NOT EXISTS libraries(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    protocol TEXT NOT NULL,
+    path TEXT NOT NULL,
+    login TEXT DEFAULT '',
+    pw BLOB DEFAULT NULL,
+    pw_scope TEXT DEFAULT '',
+    owner TEXT DEFAULT '',
+    allowed_users TEXT DEFAULT '',
+    is_private INTEGER DEFAULT 0,
+    created_by TEXT DEFAULT '',
+    stamp REAL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS settings(
     key TEXT PRIMARY KEY,
@@ -106,21 +129,56 @@ class Database:
         _safe_chmod(self.path, 0o600)
 
     def _migrate(self) -> None:
-        user_cols = {
-            row["name"] for row in self.conn.execute("PRAGMA table_info(users)")
-        }
-        cols = {
-            row["name"] for row in self.conn.execute("PRAGMA table_info(catalog)")
-        }
+        def table_cols(table: str) -> set[str]:
+            return {
+                row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})")
+            }
+
+        user_cols = table_cols("users")
+        history_cols = table_cols("history")
+        shelf_cols = table_cols("shelves")
+        catalog_cols = table_cols("catalog")
+        bookmark_cols = table_cols("bookmarks")
+        progress_cols = table_cols("progress")
+        library_cols = table_cols("libraries")
         with self.conn:
-            if "local_roots" not in user_cols:
-                self.conn.execute("ALTER TABLE users ADD COLUMN local_roots TEXT DEFAULT ''")
-            if "title" not in cols:
-                self.conn.execute("ALTER TABLE catalog ADD COLUMN title TEXT DEFAULT ''")
-            if "lang" not in cols:
-                self.conn.execute("ALTER TABLE catalog ADD COLUMN lang TEXT DEFAULT ''")
-            if "favorite" not in cols:
-                self.conn.execute("ALTER TABLE catalog ADD COLUMN favorite INTEGER DEFAULT 0")
+            for col, ddl in (
+                ("local_roots", "TEXT DEFAULT ''"),
+                ("private_salt", "BLOB DEFAULT NULL"),
+                ("private_verifier", "BLOB DEFAULT NULL"),
+                ("normal_key_by_pw", "BLOB DEFAULT NULL"),
+                ("normal_key_by_priv", "BLOB DEFAULT NULL"),
+            ):
+                if col not in user_cols:
+                    self.conn.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
+            if "is_private" not in history_cols:
+                self.conn.execute("ALTER TABLE history ADD COLUMN is_private INTEGER DEFAULT 0")
+            if "is_private" not in shelf_cols:
+                self.conn.execute("ALTER TABLE shelves ADD COLUMN is_private INTEGER DEFAULT 0")
+            for col, ddl in (
+                ("title", "TEXT DEFAULT ''"),
+                ("lang", "TEXT DEFAULT ''"),
+                ("favorite", "INTEGER DEFAULT 0"),
+                ("is_private", "INTEGER DEFAULT 0"),
+            ):
+                if col not in catalog_cols:
+                    self.conn.execute(f"ALTER TABLE catalog ADD COLUMN {col} {ddl}")
+            if "is_private" not in bookmark_cols:
+                self.conn.execute("ALTER TABLE bookmarks ADD COLUMN is_private INTEGER DEFAULT 0")
+            if "is_private" not in progress_cols:
+                self.conn.execute("ALTER TABLE progress ADD COLUMN is_private INTEGER DEFAULT 0")
+            for col, ddl in (
+                ("login", "TEXT DEFAULT ''"),
+                ("pw", "BLOB DEFAULT NULL"),
+                ("pw_scope", "TEXT DEFAULT ''"),
+                ("owner", "TEXT DEFAULT ''"),
+                ("allowed_users", "TEXT DEFAULT ''"),
+                ("is_private", "INTEGER DEFAULT 0"),
+                ("created_by", "TEXT DEFAULT ''"),
+                ("stamp", "REAL DEFAULT 0"),
+            ):
+                if col not in library_cols:
+                    self.conn.execute(f"ALTER TABLE libraries ADD COLUMN {col} {ddl}")
 
     def execute(self, sql: str, params: tuple | list = ()) -> sqlite3.Cursor:
         return self.conn.execute(sql, params)

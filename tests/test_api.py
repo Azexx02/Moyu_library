@@ -575,6 +575,217 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
             finally:
                 db.close()
 
+    async def test_dual_password_private_vault_and_library_switching(self) -> None:
+        # 1. Admin creates shared library, pre-registered missing dir, and auto_home user
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        shared_dir = self.local_root / "shared_comics"
+        res_shared = await self._api(
+            "/libraries",
+            {
+                "name": "公共漫画",
+                "protocol": "local",
+                "path": str(shared_dir),
+                "owner": "",
+                "allowed_users": "*",
+                "create_dir": True,
+            },
+        )
+        shared_id = res_shared["library"]["id"]
+        self.assertTrue(res_shared["library"]["exists"])
+        self.assertTrue(shared_dir.is_dir())
+        (shared_dir / "pub.txt").write_bytes(b"public note")
+
+        missing_dir = self.local_root / "to_mount_later"
+        res_missing = await self._api(
+            "/libraries",
+            {
+                "name": "待挂载盘",
+                "protocol": "local",
+                "path": str(missing_dir),
+                "owner": "",
+                "create_dir": False,
+            },
+        )
+        self.assertFalse(res_missing["library"]["exists"])
+
+        # Create alice with auto_home=True
+        await self._api(
+            "/admin",
+            {
+                "action": "create",
+                "name": "alice",
+                "pw": "alice-normal",
+                "editor": True,
+                "auto_home": True,
+            },
+        )
+        alice_home = self.local_root / "alice"
+        self.assertTrue(alice_home.is_dir())
+        (alice_home / "mine.txt").write_bytes(b"alice note")
+        priv_dir = alice_home / "vault"
+        priv_dir.mkdir()
+        (priv_dir / "secret.txt").write_bytes(b"vault note")
+
+        # 2. Normal login: one-click switching between 我的书库 and 公共漫画
+        await self._api("/exit", {})
+        info_norm = await self._api("/signin", {"name": "alice", "pw": "alice-normal"})
+        self.assertFalse(info_norm["private_mode"])
+        names = [x["name"] for x in info_norm["libraries"]]
+        self.assertIn("我的书库", names)
+        self.assertIn("公共漫画", names)
+        home_id = next(x["id"] for x in info_norm["libraries"] if x["name"] == "我的书库")
+
+        # Switch to home then shared without logout
+        sw_home = await self._api("/connect", {"library_id": home_id})
+        self.assertFalse(sw_home["lib_private"])
+        self.assertEqual(sw_home["library_id"], home_id)
+        sw_pub = await self._api("/connect", {"library_id": shared_id})
+        self.assertFalse(sw_pub["lib_private"])
+        self.assertEqual(sw_pub["library_id"], shared_id)
+
+        # Normal session cannot create private library
+        await self._api(
+            "/libraries",
+            {
+                "name": "私密库",
+                "protocol": "local",
+                "path": str(priv_dir),
+                "is_private": True,
+            },
+            403,
+        )
+
+        # 3. Set private password (reject wrong normal pw, identical pw, >256 chars)
+        await self._api(
+            "/private-password",
+            {"action": "set", "normal_pw": "wrong", "pw": "alice-secret"},
+            400,
+        )
+        await self._api(
+            "/private-password",
+            {"action": "set", "normal_pw": "alice-normal", "pw": "alice-normal"},
+            400,
+        )
+        await self._api(
+            "/private-password",
+            {"action": "set", "normal_pw": "alice-normal", "pw": "x" * 257},
+            400,
+        )
+        await self._api(
+            "/private-password",
+            {"action": "set", "normal_pw": "alice-normal", "pw": "alice-secret"},
+        )
+
+        # 4. Private login with private password
+        await self._api("/exit", {})
+        info_priv = await self._api("/signin", {"name": "alice", "pw": "alice-secret"})
+        self.assertTrue(info_priv["private_mode"])
+
+        # Create private local library and private SMB library (encrypted with private key)
+        res_priv_lib = await self._api(
+            "/libraries",
+            {
+                "name": "我的私密库",
+                "protocol": "local",
+                "path": str(priv_dir),
+                "is_private": True,
+            },
+        )
+        priv_lib_id = res_priv_lib["library"]["id"]
+        self.assertTrue(res_priv_lib["library"]["is_private"])
+        await self._api(
+            "/libraries",
+            {
+                "name": "私密SMB",
+                "protocol": "smb",
+                "path": r"\\127.0.0.1\share",
+                "login": "u",
+                "pw": "smb-priv-pw",
+                "is_private": True,
+            },
+        )
+
+        # Connect to private library, record private shelf/progress
+        sw_priv = await self._api("/connect", {"library_id": priv_lib_id})
+        self.assertTrue(sw_priv["lib_private"])
+        await self._api("/shelves", {"action": "create", "name": "秘密书架"})
+        await self._api("/progress", {"key": "privbook1", "page": 7})
+
+        # Seamlessly switch from private library to normal shared library and back
+        sw_back_norm = await self._api("/connect", {"library_id": shared_id})
+        self.assertFalse(sw_back_norm["lib_private"])
+        books_norm = await self._api("/books?start=0")
+        self.assertNotIn("秘密书架", books_norm["shelves"])
+        self.assertNotIn("privbook1", books_norm["progress"])
+
+        sw_back_priv = await self._api("/connect", {"library_id": priv_lib_id})
+        self.assertTrue(sw_back_priv["lib_private"])
+        books_priv = await self._api("/books?start=0")
+        self.assertIn("秘密书架", books_priv["shelves"])
+        self.assertEqual(books_priv["progress"]["privbook1"]["page"], 7)
+
+        # 5. Export in private mode: default excludes private; include_private=1 includes
+        exp_default = await self._api("/profile/export")
+        self.assertFalse(exp_default["includes_private"])
+        self.assertNotIn("private_shelves", exp_default)
+        self.assertNotIn("privbook1", exp_default["progress"])
+        self.assertFalse(any(x["is_private"] for x in exp_default["libraries"]))
+
+        exp_all = await self._api("/profile/export?include_private=1")
+        self.assertTrue(exp_all["includes_private"])
+        self.assertIn("秘密书架", exp_all["private_shelves"])
+        self.assertIn("privbook1", exp_all["progress"])
+        self.assertTrue(any(x["is_private"] for x in exp_all["libraries"]))
+
+        # 6. Normal login sees zero private traces; import ignores private items
+        await self._api("/exit", {})
+        info_norm2 = await self._api("/signin", {"name": "alice", "pw": "alice-normal"})
+        self.assertFalse(info_norm2["private_mode"])
+        self.assertFalse(any(x["is_private"] for x in info_norm2["libraries"]))
+        exp_norm_force = await self._api("/profile/export?include_private=1")
+        self.assertFalse(exp_norm_force["includes_private"])
+        self.assertNotIn("privbook1", exp_norm_force["progress"])
+
+        await self._api(
+            "/profile/import",
+            {
+                "shelves": ["公开导入"],
+                "private_shelves": ["不该导入"],
+                "progress": {"leak": {"page": 2, "time": 1000, "is_private": True}},
+            },
+        )
+        exp_after = await self._api("/profile/export")
+        self.assertIn("公开导入", exp_after["shelves"])
+        self.assertNotIn("leak", exp_after["progress"])
+
+        # 7. Admin NEVER sees alice's private libraries
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        adm_libs = await self._api("/libraries?scope=admin")
+        self.assertFalse(any(x["is_private"] for x in adm_libs["libraries"]))
+        self.assertFalse(any(x["name"] == "我的私密库" for x in adm_libs["libraries"]))
+
+        # 8. Changing normal password rejects matching private pw, preserves private login
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "alice", "pw": "alice-normal"})
+        await self._api(
+            "/password",
+            {"old": "alice-normal", "pw": "alice-secret"},
+            400,
+        )
+        await self._api(
+            "/password",
+            {"old": "alice-normal", "pw": "alice-normal-2"},
+        )
+        await self._api("/exit", {})
+        # Old normal pw rejected, new normal pw works, private pw still works!
+        await self._api("/signin", {"name": "alice", "pw": "alice-normal"}, 403)
+        await self._api("/signin", {"name": "alice", "pw": "alice-normal-2"})
+        await self._api("/exit", {})
+        priv_again = await self._api("/signin", {"name": "alice", "pw": "alice-secret"})
+        self.assertTrue(priv_again["private_mode"])
+        self.assertTrue(any(x["name"] == "我的私密库" for x in priv_again["libraries"]))
+
 
 if __name__ == "__main__":
     unittest.main()

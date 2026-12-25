@@ -14,11 +14,10 @@ import time
 from typing import Any
 
 from aiohttp import web
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 
 from moyu.config import Config
 from moyu.db import Database
-from moyu.storage import resolve_user_local_roots
 
 SCRYPT_N = 32768
 SCRYPT_R = 8
@@ -71,12 +70,66 @@ async def _parse_json(request: web.Request) -> dict[str, Any]:
 class AccountService:
     """Manages site accounts, sessions, password changes, and NAS credential history."""
 
-    def __init__(self, db: Database, config: Config) -> None:
+    def __init__(
+        self, db: Database, config: Config, library_sources: Any = None
+    ) -> None:
         self.db = db
         self.config = config
+        self.library_sources = library_sources
         self.logins: dict[str, dict[str, Any]] = {}
         self.auth_limit = asyncio.Semaphore(2)
         self.tries: dict[str, list[float]] = collections.defaultdict(list)
+
+    def _ensure_normal_dek(self, user_row: Any, pw_key: Fernet) -> tuple[bytes, Fernet]:
+        wrapped = user_row["normal_key_by_pw"]
+        if wrapped:
+            try:
+                dek = pw_key.decrypt(wrapped)
+                return dek, Fernet(dek)
+            except InvalidToken:
+                pass
+        dek = Fernet.generate_key()
+        dek_fernet = Fernet(dek)
+        owner = user_row["name"]
+        with self.db.conn:
+            hist_rows = self.db.execute(
+                "SELECT rowid, pw FROM history WHERE owner = ? AND is_private = 0 AND pw IS NOT NULL",
+                (owner,),
+            ).fetchall()
+            for r in hist_rows:
+                try:
+                    pt = pw_key.decrypt(r["pw"])
+                    self.db.execute(
+                        "UPDATE history SET pw = ? WHERE rowid = ?",
+                        (dek_fernet.encrypt(pt), r["rowid"]),
+                    )
+                except InvalidToken:
+                    self.db.execute(
+                        "UPDATE history SET pw = NULL WHERE rowid = ?",
+                        (r["rowid"],),
+                    )
+            lib_rows = self.db.execute(
+                "SELECT id, pw FROM libraries "
+                "WHERE owner = ? AND is_private = 0 AND pw_scope = 'normal' AND pw IS NOT NULL",
+                (owner,),
+            ).fetchall()
+            for r in lib_rows:
+                try:
+                    pt = pw_key.decrypt(r["pw"])
+                    self.db.execute(
+                        "UPDATE libraries SET pw = ? WHERE id = ?",
+                        (dek_fernet.encrypt(pt), r["id"]),
+                    )
+                except InvalidToken:
+                    self.db.execute(
+                        "UPDATE libraries SET pw = NULL WHERE id = ?",
+                        (r["id"],),
+                    )
+            self.db.execute(
+                "UPDATE users SET normal_key_by_pw = ? WHERE name = ?",
+                (pw_key.encrypt(dek), owner),
+            )
+        return dek, dek_fernet
 
     def create_user(
         self,
@@ -87,11 +140,21 @@ class AccountService:
         local_roots: str = "",
     ) -> None:
         salt = os.urandom(16)
-        verifier, _ = derive_credentials(password, salt)
+        verifier, pw_key = derive_credentials(password, salt)
+        dek = Fernet.generate_key()
         self.db.execute(
-            "INSERT INTO users(name, salt, verifier, admin, editor, active, local_roots) "
-            "VALUES(?, ?, ?, ?, ?, 1, ?)",
-            (name, salt, verifier, int(admin), int(editor), local_roots.strip()[:500]),
+            "INSERT INTO users("
+            "name, salt, verifier, admin, editor, active, local_roots, normal_key_by_pw"
+            ") VALUES(?, ?, ?, ?, ?, 1, ?, ?)",
+            (
+                name,
+                salt,
+                verifier,
+                int(admin),
+                int(editor),
+                local_roots.strip()[:500],
+                pw_key.encrypt(dek),
+            ),
         )
         self.db.commit()
 
@@ -125,21 +188,42 @@ class AccountService:
 
         return False
 
-    def list_history(self, name: str) -> list[dict[str, Any]]:
-        rows = self.db.execute(
-            "SELECT rowid AS id, path, login, pw IS NOT NULL AS saved "
-            "FROM history WHERE owner = ? ORDER BY stamp DESC",
-            (name,),
-        )
+    def list_history(
+        self, name: str, include_private: bool = False
+    ) -> list[dict[str, Any]]:
+        if include_private:
+            rows = self.db.execute(
+                "SELECT rowid AS id, path, login, pw IS NOT NULL AS saved, "
+                "COALESCE(is_private, 0) AS is_private "
+                "FROM history WHERE owner = ? ORDER BY stamp DESC",
+                (name,),
+            )
+        else:
+            rows = self.db.execute(
+                "SELECT rowid AS id, path, login, pw IS NOT NULL AS saved, "
+                "COALESCE(is_private, 0) AS is_private "
+                "FROM history WHERE owner = ? AND COALESCE(is_private, 0) = 0 "
+                "ORDER BY stamp DESC",
+                (name,),
+            )
         return [dict(row) for row in rows]
 
     def remember_connection(
-        self, session: dict[str, Any], path: str, user: str, pw: str, save: bool
+        self,
+        session: dict[str, Any],
+        path: str,
+        user: str,
+        pw: str,
+        save: bool,
+        is_private: bool = False,
     ) -> None:
-        encrypted = session["key"].encrypt(pw.encode()) if save else None
+        use_private = bool(is_private and session.get("private_mode"))
+        cipher = session.get("private_key") if use_private else session.get("key")
+        encrypted = cipher.encrypt(pw.encode()) if (save and cipher is not None) else None
         self.db.execute(
-            "INSERT OR REPLACE INTO history VALUES(?, ?, ?, ?, ?)",
-            (session["name"], path, user, encrypted, time.time()),
+            "INSERT OR REPLACE INTO history(owner, path, login, pw, stamp, is_private) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            (session["name"], path, user, encrypted, time.time(), int(use_private)),
         )
         self.db.commit()
 
@@ -147,12 +231,24 @@ class AccountService:
         self, session: dict[str, Any], path: str, user: str
     ) -> str | None:
         row = self.db.execute(
-            "SELECT pw FROM history WHERE owner = ? AND path = ? AND login = ?",
+            "SELECT pw, COALESCE(is_private, 0) AS is_private FROM history "
+            "WHERE owner = ? AND path = ? AND login = ?",
             (session["name"], path, user),
         ).fetchone()
-        if row and row[0]:
-            return session["key"].decrypt(row[0]).decode()
-        return None
+        if not row or not row[0]:
+            return None
+        if row["is_private"]:
+            if not session.get("private_mode"):
+                return None
+            cipher = session.get("private_key")
+        else:
+            cipher = session.get("key")
+        if cipher is None:
+            return None
+        try:
+            return cipher.decrypt(row[0]).decode()
+        except (InvalidToken, UnicodeDecodeError):
+            return None
 
     def revoke_session(self, token: str | None) -> None:
         if not token:
@@ -200,24 +296,46 @@ class AccountService:
         if not 1 <= len(new_password) <= 256:
             raise ValueError("密码需为 1 至 256 个字符。")
         salt = os.urandom(16)
-        verifier, _ = derive_credentials(new_password, salt)
+        verifier, pw_key = derive_credentials(new_password, salt)
+        dek = Fernet.generate_key()
         with self.db.conn:
             self.db.execute(
-                "UPDATE users SET salt = ?, verifier = ?, active = 1 WHERE name = ?",
-                (salt, verifier, name),
+                "UPDATE users SET salt = ?, verifier = ?, active = 1, "
+                "normal_key_by_pw = ?, normal_key_by_priv = NULL WHERE name = ?",
+                (salt, verifier, pw_key.encrypt(dek), name),
             )
-            self.db.execute("UPDATE history SET pw = NULL WHERE owner = ?", (name,))
+            self.db.execute(
+                "UPDATE history SET pw = NULL WHERE owner = ? AND COALESCE(is_private, 0) = 0",
+                (name,),
+            )
+            self.db.execute(
+                "UPDATE libraries SET pw = NULL "
+                "WHERE owner = ? AND COALESCE(is_private, 0) = 0 AND pw_scope = 'normal'",
+                (name,),
+            )
 
     def user_info_response(self, session: dict[str, Any]) -> web.Response:
+        from moyu.libraries import effective_user_local_roots
+
         user = self.get_user(session["name"])
-        eff_roots, root_pairs = resolve_user_local_roots(user, self.config)
+        private_mode = bool(session.get("private_mode"))
+        eff_roots, root_pairs = effective_user_local_roots(user, self.config, self.db)
+        libraries = (
+            self.library_sources.list_for_session(user, session)
+            if self.library_sources is not None
+            else []
+        )
         return web.json_response(
             {
                 "name": session["name"],
                 "admin": user["admin"],
                 "editor": user["editor"] or user["admin"],
-                "history": self.list_history(session["name"]),
+                "history": self.list_history(session["name"], include_private=private_mode),
                 "connected": bool(session.get("lib")),
+                "private_mode": private_mode,
+                "lib_private": bool(private_mode and session.get("lib_private")),
+                "library_id": session.get("library_id"),
+                "libraries": libraries,
                 "local_roots": [str(p) for p in eff_roots],
                 "local_root_items": [
                     {"label": label, "path": str(path)} for label, path in root_pairs
@@ -250,18 +368,50 @@ class AccountService:
         user = self.get_user(name)
         salt = user["salt"] if user else bytes(16)
         async with self.auth_limit:
-            value, key = await asyncio.to_thread(derive_credentials, pw, salt)
+            value, pw_key = await asyncio.to_thread(derive_credentials, pw, salt)
+
+        normal_ok = bool(user) and hmac.compare_digest(value, user["verifier"])
+        private_ok = False
+        priv_key_derived: Fernet | None = None
+        if (
+            user
+            and not normal_ok
+            and user["private_salt"]
+            and user["private_verifier"]
+        ):
+            async with self.auth_limit:
+                priv_val, priv_key_derived = await asyncio.to_thread(
+                    derive_credentials, pw, user["private_salt"]
+                )
+            private_ok = hmac.compare_digest(priv_val, user["private_verifier"])
 
         current = self.get_user(user["name"]) if user else None
         if (
             not user
             or not user["active"]
-            or not hmac.compare_digest(value, user["verifier"])
+            or (not normal_ok and not private_ok)
             or current is None
             or tuple(user) != tuple(current)
         ):
             self.db.add_audit(name, client_ip, "signin_failed")
             return fail("账号或密码错误，或账号已停用。", 403)
+
+        if private_ok and priv_key_derived is not None:
+            private_mode = True
+            private_key: Fernet | None = priv_key_derived
+            session_key: Fernet | None = None
+            if user["normal_key_by_priv"]:
+                try:
+                    dek = priv_key_derived.decrypt(user["normal_key_by_priv"])
+                    session_key = Fernet(dek)
+                except InvalidToken:
+                    session_key = None
+        else:
+            private_mode = False
+            private_key = None
+            _, session_key = await asyncio.to_thread(
+                self._ensure_normal_dek, user, pw_key
+            )
 
         self.tries[client_ip] = []
         self.revoke_session(request.cookies.get(COOKIE_NAME))
@@ -270,7 +420,11 @@ class AccountService:
         session: dict[str, Any] = {
             "id": secrets.token_hex(8),
             "name": user["name"],
-            "key": key,
+            "key": session_key,
+            "private_key": private_key,
+            "private_mode": private_mode,
+            "lib_private": False,
+            "library_id": None,
             "until": now + age,
             "ip": client_ip,
             "ua": request.headers.get("User-Agent", "")[:120],
@@ -328,35 +482,37 @@ class AccountService:
                 return fail("新密码需为 1 至 256 个字符。")
             user = self.get_user(owner)
             async with self.auth_limit:
-                old_verifier, _ = await asyncio.to_thread(
+                old_verifier, old_pw_key = await asyncio.to_thread(
                     derive_credentials, old_pw, user["salt"]
                 )
             if not hmac.compare_digest(old_verifier, user["verifier"]):
                 return fail("当前密码错误。")
 
+            if user["private_salt"] and user["private_verifier"]:
+                async with self.auth_limit:
+                    chk_priv, _ = await asyncio.to_thread(
+                        derive_credentials, new_pw, user["private_salt"]
+                    )
+                if hmac.compare_digest(chk_priv, user["private_verifier"]):
+                    return fail("普通密码不能与私密空间密码相同。")
+
+            dek, dek_fernet = await asyncio.to_thread(
+                self._ensure_normal_dek, user, old_pw_key
+            )
             salt = os.urandom(16)
             async with self.auth_limit:
-                verifier, new_key = await asyncio.to_thread(
+                verifier, new_pw_key = await asyncio.to_thread(
                     derive_credentials, new_pw, salt
                 )
 
             with self.db.conn:
-                rows = self.db.execute(
-                    "SELECT rowid, pw FROM history WHERE owner = ? AND pw IS NOT NULL",
-                    (owner,),
-                ).fetchall()
-                for row in rows:
-                    plaintext = session["key"].decrypt(row[1])
-                    self.db.execute(
-                        "UPDATE history SET pw = ? WHERE rowid = ?",
-                        (new_key.encrypt(plaintext), row[0]),
-                    )
                 self.db.execute(
-                    "UPDATE users SET salt = ?, verifier = ? WHERE name = ?",
-                    (salt, verifier, owner),
+                    "UPDATE users SET salt = ?, verifier = ?, normal_key_by_pw = ? "
+                    "WHERE name = ?",
+                    (salt, verifier, new_pw_key.encrypt(dek), owner),
                 )
 
-            session["key"] = new_key
+            session["key"] = dek_fernet
             for tok, active in list(self.logins.items()):
                 if active["name"] == owner and active is not session:
                     self.revoke_session(tok)
@@ -397,11 +553,23 @@ class AccountService:
                         derive_credentials, payload["pw"], salt
                     )
                 self.db.execute(
-                    "INSERT INTO users(name, salt, verifier, admin, editor, active, local_roots) "
-                    "VALUES(?, ?, ?, 0, ?, 1, ?)",
-                    (name, salt, verifier, int(bool(payload.get("editor"))), raw_roots),
+                    "INSERT INTO users("
+                    "name, salt, verifier, admin, editor, active, local_roots, normal_key_by_pw"
+                    ") VALUES(?, ?, ?, 0, ?, 1, ?, ?)",
+                    (
+                        name,
+                        salt,
+                        verifier,
+                        int(bool(payload.get("editor"))),
+                        raw_roots,
+                        derive_credentials(payload["pw"], salt)[1].encrypt(
+                            Fernet.generate_key()
+                        ),
+                    ),
                 )
                 self.db.commit()
+                if payload.get("auto_home") and self.library_sources is not None:
+                    self.library_sources.create_default_home_for_user(name)
             elif action in ("active", "editor", "admin", "reset", "delete", "roots"):
                 if not self.get_user(name):
                     return fail("用户不存在。")
@@ -417,16 +585,26 @@ class AccountService:
                 elif action == "reset":
                     salt = os.urandom(16)
                     async with self.auth_limit:
-                        verifier, _ = await asyncio.to_thread(
+                        verifier, pw_key = await asyncio.to_thread(
                             derive_credentials, payload["pw"], salt
                         )
+                    dek = Fernet.generate_key()
                     with self.db.conn:
                         self.db.execute(
-                            "UPDATE users SET salt = ?, verifier = ? WHERE name = ?",
-                            (salt, verifier, name),
+                            "UPDATE users SET salt = ?, verifier = ?, "
+                            "normal_key_by_pw = ?, normal_key_by_priv = NULL WHERE name = ?",
+                            (salt, verifier, pw_key.encrypt(dek), name),
                         )
                         self.db.execute(
-                            "UPDATE history SET pw = NULL WHERE owner = ?", (name,)
+                            "UPDATE history SET pw = NULL "
+                            "WHERE owner = ? AND COALESCE(is_private, 0) = 0",
+                            (name,),
+                        )
+                        self.db.execute(
+                            "UPDATE libraries SET pw = NULL "
+                            "WHERE owner = ? AND COALESCE(is_private, 0) = 0 "
+                            "AND pw_scope = 'normal'",
+                            (name,),
                         )
                 elif action == "delete":
                     with self.db.conn:
@@ -436,6 +614,7 @@ class AccountService:
                             ("catalog", "owner"),
                             ("progress", "owner"),
                             ("bookmarks", "owner"),
+                            ("libraries", "owner"),
                             ("users", "name"),
                         ):
                             self.db.execute(f"DELETE FROM {table} WHERE {col} = ?", (name,))
@@ -504,6 +683,137 @@ class AccountService:
             )
             return web.json_response({"ok": True})
         return fail("会话不存在或已过期。", 404)
+
+    async def handle_private_password(self, request: web.Request) -> web.Response:
+        session = request["a"]
+        owner = session["name"]
+        try:
+            payload = await _parse_json(request)
+        except ValueError as exc:
+            return fail(str(exc), 400)
+
+        normal_pw = payload.get("normal_pw")
+        action = str(payload.get("action", "set")).strip().lower()
+        if not isinstance(normal_pw, str) or not normal_pw:
+            return fail("请填写当前普通登录密码。", 400)
+
+        user = self.get_user(owner)
+        async with self.auth_limit:
+            norm_verifier, norm_pw_key = await asyncio.to_thread(
+                derive_credentials, normal_pw, user["salt"]
+            )
+        if not hmac.compare_digest(norm_verifier, user["verifier"]):
+            return fail("当前普通登录密码错误。", 400)
+
+        if action == "clear":
+            with self.db.conn:
+                self.db.execute(
+                    "UPDATE users SET private_salt = NULL, private_verifier = NULL, "
+                    "normal_key_by_priv = NULL WHERE name = ?",
+                    (owner,),
+                )
+                self.db.execute(
+                    "UPDATE history SET pw = NULL WHERE owner = ? AND is_private = 1",
+                    (owner,),
+                )
+                self.db.execute(
+                    "UPDATE libraries SET pw = NULL "
+                    "WHERE owner = ? AND is_private = 1 AND pw_scope = 'private'",
+                    (owner,),
+                )
+            for tok, active in list(self.logins.items()):
+                if (
+                    active["name"] == owner
+                    and active.get("private_mode")
+                    and active is not session
+                ):
+                    self.revoke_session(tok)
+            if session.get("private_mode"):
+                session["private_mode"] = False
+                session["private_key"] = None
+                session["lib_private"] = False
+                lib = session.pop("lib", None)
+                if lib:
+                    asyncio.create_task(asyncio.to_thread(lib.disconnect))
+                session["library_id"] = None
+                session["key"] = self._ensure_normal_dek(user, norm_pw_key)[1]
+            return self.user_info_response(session)
+
+        new_priv = payload.get("pw")
+        if not isinstance(new_priv, str) or not 1 <= len(new_priv) <= 256:
+            return fail("私密空间密码需为 1 至 256 个字符。", 400)
+        if new_priv == normal_pw:
+            return fail("私密空间密码不能与普通密码相同。", 400)
+
+        dek, _ = await asyncio.to_thread(self._ensure_normal_dek, user, norm_pw_key)
+        priv_salt = os.urandom(16)
+        async with self.auth_limit:
+            priv_verifier, new_priv_key = await asyncio.to_thread(
+                derive_credentials, new_priv, priv_salt
+            )
+
+        old_priv_key: Fernet | None = session.get("private_key")
+        with self.db.conn:
+            if old_priv_key is not None:
+                hist_rows = self.db.execute(
+                    "SELECT rowid, pw FROM history WHERE owner = ? AND is_private = 1 AND pw IS NOT NULL",
+                    (owner,),
+                ).fetchall()
+                for r in hist_rows:
+                    try:
+                        pt = old_priv_key.decrypt(r["pw"])
+                        self.db.execute(
+                            "UPDATE history SET pw = ? WHERE rowid = ?",
+                            (new_priv_key.encrypt(pt), r["rowid"]),
+                        )
+                    except InvalidToken:
+                        self.db.execute(
+                            "UPDATE history SET pw = NULL WHERE rowid = ?",
+                            (r["rowid"],),
+                        )
+                lib_rows = self.db.execute(
+                    "SELECT id, pw FROM libraries "
+                    "WHERE owner = ? AND is_private = 1 AND pw_scope = 'private' AND pw IS NOT NULL",
+                    (owner,),
+                ).fetchall()
+                for r in lib_rows:
+                    try:
+                        pt = old_priv_key.decrypt(r["pw"])
+                        self.db.execute(
+                            "UPDATE libraries SET pw = ? WHERE id = ?",
+                            (new_priv_key.encrypt(pt), r["id"]),
+                        )
+                    except InvalidToken:
+                        self.db.execute(
+                            "UPDATE libraries SET pw = NULL WHERE id = ?",
+                            (r["id"],),
+                        )
+            elif user["private_verifier"]:
+                self.db.execute(
+                    "UPDATE history SET pw = NULL WHERE owner = ? AND is_private = 1",
+                    (owner,),
+                )
+                self.db.execute(
+                    "UPDATE libraries SET pw = NULL "
+                    "WHERE owner = ? AND is_private = 1 AND pw_scope = 'private'",
+                    (owner,),
+                )
+            self.db.execute(
+                "UPDATE users SET private_salt = ?, private_verifier = ?, "
+                "normal_key_by_priv = ? WHERE name = ?",
+                (priv_salt, priv_verifier, new_priv_key.encrypt(dek), owner),
+            )
+
+        if session.get("private_mode"):
+            session["private_key"] = new_priv_key
+        for tok, active in list(self.logins.items()):
+            if (
+                active["name"] == owner
+                and active.get("private_mode")
+                and active is not session
+            ):
+                self.revoke_session(tok)
+        return self.user_info_response(session)
 
     async def handle_audit(self, request: web.Request) -> web.Response:
         if not request["u"]["admin"]:

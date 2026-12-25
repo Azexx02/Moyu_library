@@ -1985,3 +1985,125 @@ textarea {
     padding: 12px 20px;
   }
 }
+
+/* Unified library switcher & management */
+#quickLibs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 14px;
+}
+
+.quickLibBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  font-size: 13px;
+  background: var(--paper);
+  border: 1px solid var(--border);
+}
+
+.quickLibBtn.isPrivate {
+  border-style: dashed;
+}
+
+.libBadge {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--sub);
+  color: var(--muted);
+}
+
+#libSwitchArea {
+  margin-bottom: 18px;
+}
+
+#libSwitchList {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#libSwitchList button.isPrivate .number {
+  color: var(--accent);
+}
+
+.libRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.libMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.libMeta strong,
+.libMeta small {
+  overflow-wrap: anywhere;
+}
+
+.libStatus {
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.libStatus.ok {
+  background: #3893691f;
+  color: #2c7a56;
+}
+
+.dark .libStatus.ok {
+  color: #79d2a6;
+}
+
+.libStatus.pending {
+  background: #f59e0b1f;
+  color: #b45309;
+}
+
+.dark .libStatus.pending {
+  color: #fbbf24;
+}
+
+.dockerSnippet {
+  display: inline-block;
+  margin-top: 4px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 12px;
+  background: var(--sub);
+  color: var(--ink);
+  user-select: all;
+}
+
+.compactForm {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.compactForm select,
+.compactForm input:not([type="checkbox"]) {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--paper);
+}
+
+#saveLibName {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 8px;
+}
