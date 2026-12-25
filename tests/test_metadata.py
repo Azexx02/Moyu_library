@@ -78,6 +78,40 @@ class TestMetadataParser(unittest.TestCase):
         self.assertIn("short", extra["tags"])
         self.assertIn("color", extra["tags"])
 
+    def test_multilingual_tags_and_no_short_iso_false_positives(self) -> None:
+        self.assertEqual(
+            parse_comic_name("[Author] Mi Comic [Español] [Digital].cbz").lang,
+            "Español",
+        )
+        m_es = parse_comic_name("[Author] Historia [Español].cbz")
+        self.assertEqual(m_es.lang, "Español")
+        self.assertEqual(m_es.title, "Historia")
+        self.assertEqual(parse_comic_name("[A] Titre [Français].zip").lang, "Français")
+        self.assertEqual(parse_comic_name("[A] История [Русский].cbz").lang, "Русский")
+        self.assertEqual(parse_comic_name("[A] Obra [Português].cbz").lang, "Português")
+        self.assertEqual(parse_comic_name("[A] Artbook [Textless].cbz").lang, "无字")
+        self.assertEqual(parse_comic_name("[A] Story [es].cbz").lang, "Español")
+
+        # Script heuristics before Latin fallback
+        self.assertEqual(detect_language_from_text("Привет мир"), "Русский")
+        self.assertEqual(detect_language_from_text("สวัสดี"), "ไทย")
+        self.assertEqual(detect_language_from_text("Año nuevo"), "Español")
+
+        # Short ISO codes must not trigger inside normal English bracket phrases
+        m_it = parse_comic_name("[Author] My Story (It happened).cbz")
+        self.assertEqual(m_it.lang, "English")
+        self.assertIn("(It happened)", m_it.title)
+        m_id = parse_comic_name("[Author] My Story (Id 123).cbz")
+        self.assertEqual(m_id.lang, "English")
+
+    def test_parse_info_json_skips_translated_language_tag(self) -> None:
+        raw = """{
+          "title": "Historia",
+          "tags": {"language": ["translated", "spanish"], "misc": ["color"]}
+        }""".encode("utf-8")
+        extra = parse_info_json(raw)
+        self.assertEqual(extra["lang"], "Español")
+
 
 if __name__ == "__main__":
     unittest.main()
