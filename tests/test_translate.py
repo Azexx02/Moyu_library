@@ -107,6 +107,76 @@ class TestTranslation(unittest.IsolatedAsyncioTestCase):
             psm_idx = cmd.index("--psm")
             self.assertEqual(cmd[psm_idx + 1], "11")
 
+    def _synthetic_manga_page_with_vertical_bubble(self) -> bytes:
+        from PIL import ImageDraw
+
+        im = Image.new("RGB", (600, 800), (140, 140, 140))
+        draw = ImageDraw.Draw(im)
+        # Black-bordered vertical oval speech bubble (approx 110x240)
+        draw.ellipse((350, 120, 460, 360), fill=(252, 250, 244), outline=(15, 15, 15), width=5)
+        # Simulated dark vertical text strokes inside the bubble
+        for yy in range(165, 315, 16):
+            draw.rectangle((394, yy, 416, yy + 9), fill=(20, 20, 20))
+        # Outer white border stripe (should be ignored by border flood-fill)
+        draw.rectangle((0, 0, 599, 25), fill=(255, 255, 255))
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        return buf.getvalue()
+
+    def test_detect_speech_bubbles_finds_enclosed_white_bubble_with_text(self) -> None:
+        from moyu.translate import detect_speech_bubbles
+
+        im = Image.open(io.BytesIO(self._synthetic_manga_page_with_vertical_bubble())).convert("RGB")
+        bubbles = detect_speech_bubbles(im)
+        self.assertEqual(len(bubbles), 1)
+        b = bubbles[0]
+        self.assertTrue(b["vertical"])
+        self.assertTrue(b["bg"].startswith("#"))
+        # Sampled background should be bright/near-white
+        r = int(b["bg"][1:3], 16)
+        self.assertGreater(r, 230)
+        self.assertGreater(b["x"], 50.0)
+        self.assertLess(b["y"], 25.0)
+
+    def test_run_local_ocr_bubble_first_uses_psm_5_and_marks_in_bubble(self) -> None:
+        from moyu.translate import run_local_ocr
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            psm = cmd[cmd.index("--psm") + 1]
+            if psm == "5":
+                return mock.Mock(
+                    returncode=0,
+                    stdout=(
+                        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+                        "5\t1\t1\t1\t1\t1\t40\t40\t30\t30\t92.0\t早\n"
+                        "5\t1\t1\t1\t2\t1\t40\t76\t30\t30\t92.0\t安\n"
+                    ),
+                    stderr="",
+                )
+            return mock.Mock(
+                returncode=0,
+                stdout="level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n",
+                stderr="",
+            )
+
+        with (
+            mock.patch("moyu.translate.shutil.which", return_value="/usr/bin/tesseract"),
+            mock.patch("moyu.translate.subprocess.run", side_effect=fake_run),
+        ):
+            blocks = run_local_ocr(
+                self._synthetic_manga_page_with_vertical_bubble(), "jpn+jpn_vert+eng"
+            )
+
+        psms = [c[c.index("--psm") + 1] for c in calls]
+        self.assertIn("5", psms)
+        self.assertEqual(len(blocks), 1)
+        self.assertTrue(blocks[0]["in_bubble"])
+        self.assertTrue(blocks[0]["vertical"])
+        self.assertEqual(blocks[0]["orig"], "早安")
+
     def test_map_target_lang(self) -> None:
         self.assertEqual(map_target_lang("简体中文", "deepl"), "ZH-HANS")
         self.assertEqual(map_target_lang("繁体中文", "deeplx"), "ZH-HANT")

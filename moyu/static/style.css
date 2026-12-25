@@ -710,6 +710,24 @@ form small {
   font-weight: 600;
 }
 
+.badges .sourceBadge,
+.docSourceBadge {
+  background: #47688a1f;
+  color: #38597c;
+  border-radius: 6px;
+  font-size: 12px;
+  padding: 2px 8px;
+}
+
+.dark .badges .sourceBadge,
+.dark .docSourceBadge {
+  color: #9ec0e6;
+}
+
+.virtualLibBtn {
+  font-weight: 600;
+}
+
 .dark .badges .langBadge {
   color: #79d2a6;
 }
@@ -1657,6 +1675,30 @@ strong {
 .transBubble:hover {
   z-index: 5;
   background: #fffdf6;
+}
+
+.transBubble.inBubble {
+  border: none;
+  border-radius: 38% / 34%;
+  background: var(--bubble-bg, #fffdf6);
+  color: var(--bubble-fg, #111111);
+  box-shadow: 0 0 6px 4px var(--bubble-bg, #fffdf6);
+  opacity: var(--trans-opacity, 0.96);
+  overflow: hidden;
+  padding: 3px 5px;
+  line-height: 1.22;
+}
+
+.transBubble.inBubble:hover {
+  background: var(--bubble-bg, #fffdf6);
+  outline: 1.5px dashed rgba(240, 115, 71, 0.85);
+}
+
+.transBubble.verticalText {
+  writing-mode: vertical-rl;
+  text-orientation: upright;
+  letter-spacing: 0.04em;
+  line-height: 1.25;
 }
 
 .transPin {

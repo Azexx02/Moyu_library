@@ -931,6 +931,122 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(priv_again["private_mode"])
         self.assertTrue(any(x["name"] == "我的私密库" for x in priv_again["libraries"]))
 
+    async def test_virtual_all_and_private_only_views(self) -> None:
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        shared_dir = self.local_root / "pub_all"
+        shared_dir.mkdir()
+        (shared_dir / "public_doc.txt").write_bytes(b"public doc")
+        await self._api(
+            "/libraries",
+            {
+                "name": "公共库",
+                "protocol": "local",
+                "path": str(shared_dir),
+                "owner": "",
+                "allowed_users": "*",
+            },
+        )
+        viewer_root = self.local_root / "viewer_root"
+        home_dir = viewer_root / "home"
+        vault_dir = viewer_root / "vault"
+        home_dir.mkdir(parents=True)
+        vault_dir.mkdir(parents=True)
+        (home_dir / "home_doc.txt").write_bytes(b"home doc")
+        (vault_dir / "vault_doc.txt").write_bytes(b"vault doc")
+        await self._api(
+            "/admin",
+            {
+                "action": "create",
+                "name": "viewer",
+                "pw": "viewer-norm",
+                "editor": True,
+                "local_roots": f"{home_dir},{vault_dir}",
+                "home_path": str(home_dir),
+            },
+        )
+
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "viewer", "pw": "viewer-norm"})
+        await self._api(
+            "/private-password",
+            {"action": "set", "normal_pw": "viewer-norm", "pw": "viewer-priv"},
+        )
+
+        # Normal session: virtual:private forbidden, virtual:all merges home + public
+        await self._api("/connect", {"library_id": "virtual:private"}, 403)
+        conn_all = await self._api("/connect", {"library_id": "virtual:all"})
+        self.assertEqual(conn_all["library_id"], "virtual:all")
+        for _ in range(25):
+            all_books = await self._api("/books?start=0")
+            if not all_books["busy"]:
+                break
+            await asyncio.sleep(0.05)
+        all_names = {b[1] for b in all_books["items"]}
+        self.assertIn("public_doc.txt", all_names)
+        self.assertIn("home_doc.txt", all_names)
+
+        # Mark public_doc as individually private in private mode and add vault library
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "viewer", "pw": "viewer-priv"})
+        await self._api(
+            "/libraries",
+            {
+                "name": "私密库",
+                "protocol": "local",
+                "path": str(vault_dir),
+                "is_private": True,
+            },
+        )
+        pub_key = next(b[0] for b in all_books["items"] if b[1] == "public_doc.txt")
+        await self._api("/private-items", {"key": pub_key, "private": True})
+
+        # Connect virtual:all in private mode: sees all 3 + item_sources tags
+        await self._api("/connect", {"library_id": "virtual:all"})
+        for _ in range(25):
+            pv_all = await self._api("/books?start=0")
+            if not pv_all["busy"]:
+                break
+            await asyncio.sleep(0.05)
+        pv_all_names = {b[1] for b in pv_all["items"]}
+        self.assertIn("public_doc.txt", pv_all_names)
+        self.assertIn("home_doc.txt", pv_all_names)
+        self.assertIn("vault_doc.txt", pv_all_names)
+        self.assertTrue(pv_all["item_sources"])
+
+        # Reading doc inside virtual:all works; upload rejected cleanly
+        doc_res = await self._api(f"/doc/{pub_key}")
+        self.assertEqual(doc_res["text"], "public doc")
+        up_resp = await self.client.post(
+            "/upload", headers=self.headers, data={"file": b"hi"}
+        )
+        self.assertEqual(up_resp.status, 400)
+
+        # Connect virtual:private: shows ONLY vault_doc.txt + marked public_doc.txt
+        await self._api("/connect", {"library_id": "virtual:private"})
+        for _ in range(25):
+            pv_only = await self._api("/books?start=0")
+            if not pv_only["busy"]:
+                break
+            await asyncio.sleep(0.05)
+        pv_only_names = {b[1] for b in pv_only["items"]}
+        self.assertIn("vault_doc.txt", pv_only_names)
+        self.assertIn("public_doc.txt", pv_only_names)
+        self.assertNotIn("home_doc.txt", pv_only_names)
+
+        # Normal login virtual:all hides both vault_doc and marked public_doc
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "viewer", "pw": "viewer-norm"})
+        await self._api("/connect", {"library_id": "virtual:all"})
+        for _ in range(25):
+            norm_all = await self._api("/books?start=0")
+            if not norm_all["busy"]:
+                break
+            await asyncio.sleep(0.05)
+        norm_names = {b[1] for b in norm_all["items"]}
+        self.assertIn("home_doc.txt", norm_names)
+        self.assertNotIn("vault_doc.txt", norm_names)
+        self.assertNotIn("public_doc.txt", norm_names)
+
 
 if __name__ == "__main__":
     unittest.main()

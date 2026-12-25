@@ -253,6 +253,16 @@ class LibrarySourceService:
             if item["protocol"] == "local":
                 covered_local.add(_norm_key(item["path"]))
 
+        # Never leak a user's private local library path back out via env:<idx> in normal mode
+        if not private_mode:
+            priv_local_rows = self.db.execute(
+                "SELECT path FROM libraries "
+                "WHERE owner = ? AND is_private = 1 AND protocol = 'local'",
+                (username,),
+            ).fetchall()
+            for prow in priv_local_rows:
+                covered_local.add(_norm_key(prow["path"]))
+
         # Append env / per-user root shortcuts not already represented by a DB row
         _env_roots, env_labels = resolve_user_local_roots(user_row, self.config)
         if (
@@ -310,6 +320,27 @@ class LibrarySourceService:
                 }
             )
         return items
+
+    def list_connectable_for_virtual(
+        self,
+        user_row: Any,
+        session: dict[str, Any],
+        only_private: bool = False,
+        include_normal_for_private_items: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return resolved, ready-to-connect libraries for virtual aggregated views."""
+        entries = self.list_for_session(user_row, session)
+        resolved: list[dict[str, Any]] = []
+        for entry in entries:
+            if entry["protocol"] == "local" and entry.get("exists") is False:
+                continue
+            if only_private and not entry["is_private"] and not include_normal_for_private_items:
+                continue
+            try:
+                resolved.append(self.resolve_for_connect(user_row, session, entry["id"]))
+            except ValueError:
+                continue
+        return resolved
 
     def list_for_admin(self, user_row: Any, session: dict[str, Any]) -> list[dict[str, Any]]:
         """Return libraries manageable by admin. Never leaks other users' private libraries."""

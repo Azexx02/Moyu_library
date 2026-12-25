@@ -33,6 +33,7 @@ __all__ = [
     "DOC_EXTS",
     "IMAGE_EXTS",
     "BookEntry",
+    "CompositeLibrary",
     "Library",
     "configure_smb",
     "detect_image_mime",
@@ -353,10 +354,137 @@ class Library:
         mime = detect_image_mime(data)
         return web.Response(body=data, content_type=f"image/{mime}")
 
+    def backend_for(self, _key: str) -> StorageBackend:
+        return self.backend
+
+    def backend_for_path(self, _path: str) -> StorageBackend:
+        return self.backend
+
+    def is_key_private(self, _key: str) -> bool:
+        return False
+
     def read(self, folder: str, file: str) -> web.Response:
         """Read a single image file from a folder path (legacy helper)."""
         data = self.backend.read_bytes(
             self.backend.join(folder, file), self.max_image_bytes
         )
+        mime = detect_image_mime(data)
+        return web.Response(body=data, content_type=f"image/{mime}")
+
+
+class CompositeLibrary:
+    """Virtual aggregated library merging multiple Library sources into one view."""
+
+    def __init__(
+        self,
+        sources: list[tuple[str, bool, Library]],
+        display_name: str = "全部书库",
+        only_private: bool = False,
+    ) -> None:
+        self.sources = sources
+        self.display_name = display_name
+        self.only_private = only_private
+        self.protocol = "multi"
+        self.path = ""
+        self.books: dict[str, BookEntry] = {}
+        self.docs: dict[str, str] = {}
+        self.parsed: dict[str, dict[str, Any]] = {}
+        self.items: list[list[Any]] = []
+        self.thumbs: OrderedDict[tuple[str, int], bytes] = OrderedDict()
+        self.preview: tuple[str, bytes | None] = ("", None)
+        self.key_lib: dict[str, Library] = {}
+        self.path_lib: dict[str, Library] = {}
+        self.item_sources: dict[str, dict[str, Any]] = {}
+        self.busy = True
+        self.last = time.monotonic()
+        self.errors = 0
+        self.closed = False
+        self.task: asyncio.Task[None] | None = None
+
+    def backend_for(self, key: str) -> StorageBackend:
+        sub = self.key_lib.get(key)
+        if sub is None:
+            raise KeyError("书目不存在或所属书库已断开。")
+        return sub.backend
+
+    def backend_for_path(self, path: str) -> StorageBackend:
+        sub = self.path_lib.get(path)
+        if sub is None:
+            raise KeyError("文档不存在或所属书库已断开。")
+        return sub.backend
+
+    def is_key_private(self, key: str) -> bool:
+        info = self.item_sources.get(key)
+        return bool(info and info.get("is_private"))
+
+    def disconnect(self) -> None:
+        self.closed = True
+        for _name, _is_priv, sub in self.sources:
+            try:
+                sub.disconnect()
+            except Exception:
+                pass
+
+    async def scan(self) -> None:
+        self.busy = True
+        self.errors = 0
+        books: dict[str, BookEntry] = {}
+        docs: dict[str, str] = {}
+        parsed: dict[str, dict[str, Any]] = {}
+        items: list[list[Any]] = []
+        key_lib: dict[str, Library] = {}
+        path_lib: dict[str, Library] = {}
+        item_sources: dict[str, dict[str, Any]] = {}
+        seen_keys: set[str] = set()
+        try:
+            for src_name, src_priv, sub in self.sources:
+                if self.closed:
+                    break
+                try:
+                    first = await asyncio.wait_for(
+                        asyncio.to_thread(sub.folder, sub.path), 15
+                    )
+                    await sub.scan(first)
+                except Exception:
+                    self.errors += 1
+                    continue
+
+                self.errors += sub.errors
+                for item in sub.items:
+                    key = item[0]
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    items.append(item)
+                    key_lib[key] = sub
+                    item_sources[key] = {"name": src_name, "is_private": src_priv}
+                    if key in sub.books:
+                        books[key] = sub.books[key]
+                        path_lib[sub.books[key].path] = sub
+                    if key in sub.docs:
+                        docs[key] = sub.docs[key]
+                        path_lib[sub.docs[key]] = sub
+                    if key in sub.parsed:
+                        parsed[key] = sub.parsed[key]
+
+                # Publish incrementally so UI populates while remaining sources scan
+                self.books = books
+                self.docs = docs
+                self.parsed = parsed
+                self.items = items
+                self.key_lib = key_lib
+                self.path_lib = path_lib
+                self.item_sources = item_sources
+        finally:
+            self.busy = False
+
+    def read_page_bytes(self, book: BookEntry, index: int) -> bytes:
+        sub = self.path_lib.get(book.path)
+        if sub is None:
+            raise KeyError("书目所属书库已断开。")
+        return sub.read_page_bytes(book, index)
+
+    def read_page_response(self, book: BookEntry, index: int) -> web.Response:
+        data = self.read_page_bytes(book, index)
         mime = detect_image_mime(data)
         return web.Response(body=data, content_type=f"image/{mime}")

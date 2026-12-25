@@ -47,7 +47,7 @@ def digest(raw: bytes) -> str:
 
 def read_doc_bytes(lib: Library, path: str, max_bytes: int = MAX_DOC_BYTES) -> bytes:
     """Read a document from the active storage backend enforcing *max_bytes*."""
-    return lib.backend.read_bytes(path, max_bytes)
+    return lib.backend_for_path(path).read_bytes(path, max_bytes)
 
 
 def commit_doc_bytes(
@@ -58,7 +58,7 @@ def commit_doc_bytes(
     max_bytes: int = MAX_DOC_BYTES,
 ) -> str:
     """Atomically write updated document bytes with a hidden .bak backup."""
-    return lib.backend.commit_bytes(path, old, data, max_bytes)
+    return lib.backend_for_path(path).commit_bytes(path, old, data, max_bytes)
 
 
 def decode_text(raw: bytes, max_bytes: int = MAX_TXT_BYTES) -> tuple[str, str]:
@@ -501,9 +501,10 @@ class DocumentService:
         if not (request["u"]["admin"] or request["u"]["editor"]):
             return fail("需要编辑权限。", 403)
 
+        backend = lib.backend_for(key)
         try:
             if request.method == "GET":
-                backups = await asyncio.to_thread(lib.backend.list_backups, path)
+                backups = await asyncio.to_thread(backend.list_backups, path)
                 return web.json_response({"backups": backups})
 
             try:
@@ -515,15 +516,15 @@ class DocumentService:
 
             action = str(payload.get("action", "")).strip()
             name = str(payload.get("name", "")).strip()
-            pattern = backup_name_pattern(lib.backend.basename(path))
+            pattern = backup_name_pattern(backend.basename(path))
             if not pattern.match(name):
                 return fail("无效的备份文件名。", 400)
 
-            backup_path = lib.backend.join(lib.backend.dirname(path), name)
+            backup_path = backend.join(backend.dirname(path), name)
             async with self.lock:
                 if action == "delete":
-                    await asyncio.to_thread(lib.backend.delete_file, backup_path)
-                    backups = await asyncio.to_thread(lib.backend.list_backups, path)
+                    await asyncio.to_thread(backend.delete_file, backup_path)
+                    backups = await asyncio.to_thread(backend.list_backups, path)
                     return web.json_response({"backups": backups})
                 if action == "restore":
                     bak_data = await asyncio.to_thread(

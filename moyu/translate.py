@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 import hashlib
 import io
 import json
@@ -337,9 +338,9 @@ def parse_tesseract_tsv(
     return blocks
 
 
-def _invoke_tesseract(exe: str, img_path: Path, lang: str) -> str:
+def _invoke_tesseract(exe: str, img_path: Path, lang: str, psm: str = "11") -> str:
     proc = subprocess.run(
-        [exe, str(img_path), "stdout", "-l", lang, "--psm", "11", "tsv"],
+        [exe, str(img_path), "stdout", "-l", lang, "--psm", psm, "tsv"],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -353,8 +354,216 @@ def _invoke_tesseract(exe: str, img_path: Path, lang: str) -> str:
     return proc.stdout
 
 
+def detect_speech_bubbles(im_rgb: Image.Image) -> list[dict[str, Any]]:
+    """Detect enclosed bright comic speech bubbles with dark text inside (pure Python + Pillow)."""
+    orig_w, orig_h = im_rgb.size
+    if orig_w < 80 or orig_h < 80:
+        return []
+
+    longest = max(orig_w, orig_h)
+    scale = min(1.0, 480.0 / float(longest))
+    sw = max(1, int(round(orig_w * scale)))
+    sh = max(1, int(round(orig_h * scale)))
+    small_gray = im_rgb.convert("L").resize((sw, sh), Image.Resampling.BILINEAR)
+    px = small_gray.load()
+    total = sw * sh
+    bright_thr = 212
+
+    visited = bytearray(total)
+    q: deque[tuple[int, int]] = deque()
+
+    # Flood-fill outer bright margins / gutters so only enclosed bubbles remain
+    for x in range(sw):
+        if px[x, 0] >= bright_thr and not visited[x]:
+            visited[x] = 1
+            q.append((x, 0))
+        bot = (sh - 1) * sw + x
+        if px[x, sh - 1] >= bright_thr and not visited[bot]:
+            visited[bot] = 1
+            q.append((x, sh - 1))
+    for y in range(1, sh - 1):
+        left_idx = y * sw
+        if px[0, y] >= bright_thr and not visited[left_idx]:
+            visited[left_idx] = 1
+            q.append((0, y))
+        right_idx = left_idx + sw - 1
+        if px[sw - 1, y] >= bright_thr and not visited[right_idx]:
+            visited[right_idx] = 1
+            q.append((sw - 1, y))
+
+    while q:
+        cx, cy = q.popleft()
+        for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+            if 0 <= nx < sw and 0 <= ny < sh:
+                idx = ny * sw + nx
+                if not visited[idx] and px[nx, ny] >= bright_thr:
+                    visited[idx] = 1
+                    q.append((nx, ny))
+
+    min_area = total * 0.0025
+    max_area = total * 0.18
+    candidates: list[dict[str, Any]] = []
+
+    for y in range(1, sh - 1):
+        row_off = y * sw
+        for x in range(1, sw - 1):
+            idx = row_off + x
+            if visited[idx] or px[x, y] < bright_thr:
+                continue
+            visited[idx] = 1
+            q.append((x, y))
+            area = 0
+            x1 = x2 = x
+            y1 = y2 = y
+            while q:
+                cx, cy = q.popleft()
+                area += 1
+                if cx < x1:
+                    x1 = cx
+                elif cx > x2:
+                    x2 = cx
+                if cy < y1:
+                    y1 = cy
+                elif cy > y2:
+                    y2 = cy
+                for dy in (-1, 0, 1):
+                    ny = cy + dy
+                    if 0 <= ny < sh:
+                        noff = ny * sw
+                        for dx in (-1, 0, 1):
+                            if dx == 0 and dy == 0:
+                                continue
+                            nx = cx + dx
+                            if 0 <= nx < sw:
+                                nidx = noff + nx
+                                if not visited[nidx] and px[nx, ny] >= bright_thr:
+                                    visited[nidx] = 1
+                                    q.append((nx, ny))
+
+            if area < min_area or area > max_area:
+                continue
+            bw = x2 - x1 + 1
+            bh = y2 - y1 + 1
+            if bw / sw > 0.44 or bh / sh > 0.46:
+                continue
+            aspect = max(bw, bh) / float(max(1, min(bw, bh)))
+            if aspect > 5.0:
+                continue
+            fill_ratio = area / float(bw * bh)
+            if fill_ratio < 0.42:
+                continue
+
+            # Verify dark ink (text strokes) exists inside inner 78% of bubble
+            ix1 = x1 + int(bw * 0.11)
+            ix2 = max(ix1 + 1, x2 - int(bw * 0.11))
+            iy1 = y1 + int(bh * 0.11)
+            iy2 = max(iy1 + 1, y2 - int(bh * 0.11))
+            dark = 0
+            inner_total = 0
+            for yy in range(iy1, iy2 + 1):
+                for xx in range(ix1, ix2 + 1):
+                    inner_total += 1
+                    if px[xx, yy] < 140:
+                        dark += 1
+            dark_ratio = dark / float(max(1, inner_total))
+            if not (0.015 <= dark_ratio <= 0.55):
+                continue
+
+            # Map back to original image pixels and compute inset rendering box
+            inv = 1.0 / scale
+            ox1 = max(0, int(round(x1 * inv)))
+            oy1 = max(0, int(round(y1 * inv)))
+            ox2 = min(orig_w, int(round((x2 + 1) * inv)))
+            oy2 = min(orig_h, int(round((y2 + 1) * inv)))
+            ow = ox2 - ox1
+            oh = oy2 - oy1
+            if ow < 24 or oh < 24:
+                continue
+
+            # Sample median bright RGB color inside the bubble
+            crop_rgb = im_rgb.crop((ox1, oy1, ox2, oy2))
+            step = max(1, int(max(ow, oh) / 24))
+            rs: list[int] = []
+            gs: list[int] = []
+            bs: list[int] = []
+            cpx = crop_rgb.load()
+            for yy in range(0, oh, step):
+                for xx in range(0, ow, step):
+                    r, g, b = cpx[xx, yy][:3]
+                    if (r + g + b) >= 540:
+                        rs.append(r)
+                        gs.append(g)
+                        bs.append(b)
+            if rs:
+                rs.sort()
+                gs.sort()
+                bs.sort()
+                mid = len(rs) // 2
+                bg_hex = f"#{rs[mid]:02x}{gs[mid]:02x}{bs[mid]:02x}"
+            else:
+                bg_hex = "#ffffff"
+
+            inset_x = ow * 0.08
+            inset_y = oh * 0.08
+            bx = _clamp((ox1 + inset_x) / orig_w * 100.0, 0.0, 96.0)
+            by = _clamp((oy1 + inset_y) / orig_h * 100.0, 0.0, 96.0)
+            bw_pct = _clamp((ow - 2 * inset_x) / orig_w * 100.0, 3.0, min(44.0, 100.0 - bx))
+            bh_pct = _clamp((oh - 2 * inset_y) / orig_h * 100.0, 3.0, min(46.0, 100.0 - by))
+            candidates.append(
+                {
+                    "crop": (ox1, oy1, ox2, oy2),
+                    "x": round(bx, 2),
+                    "y": round(by, 2),
+                    "w": round(bw_pct, 2),
+                    "h": round(bh_pct, 2),
+                    "vertical": bool(bh > bw * 1.15),
+                    "bg": bg_hex,
+                    "area": area,
+                }
+            )
+
+    candidates.sort(key=lambda c: -c["area"])
+    return candidates[:24]
+
+
+def _extract_bubble_text(tsv_text: str, cw: int, ch: int, min_conf: float = 40.0) -> str:
+    tokens: list[dict[str, Any]] = []
+    lines = tsv_text.splitlines()
+    for row in lines[1:]:
+        cols = row.split("\t")
+        if len(cols) < 12 or cols[0] != "5":
+            continue
+        text = cols[11].strip()
+        if not text or not _HAS_CONTENT_RE.search(text):
+            continue
+        try:
+            conf = float(cols[10])
+            left, top, width, height = int(cols[6]), int(cols[7]), int(cols[8]), int(cols[9])
+        except ValueError:
+            continue
+        if conf < min_conf or width < 3 or height < 3:
+            continue
+        tokens.append(
+            {
+                "x1": left,
+                "y1": top,
+                "x2": left + width,
+                "y2": top + height,
+                "text": text,
+                "conf": conf,
+            }
+        )
+    if not tokens:
+        return ""
+    ordered = _order_cluster_tokens(tokens, cw, ch)
+    orig = _join_tokens(ordered)
+    if len(orig) == 1 and not _CJK_RE.search(orig):
+        return ""
+    return orig
+
+
 def run_local_ocr(image_bytes: bytes, ocr_lang: str) -> list[dict[str, Any]]:
-    """Run local Tesseract OCR with manga preprocessing, sparse PSM, and vertical pass."""
+    """Run bubble-first local Tesseract OCR with sparse full-page fallback."""
     exe = shutil.which("tesseract")
     if not exe:
         raise ValueError(
@@ -364,33 +573,101 @@ def run_local_ocr(image_bytes: bytes, ocr_lang: str) -> list[dict[str, Any]]:
     if not _OCR_LANG_RE.match(lang):
         raise ValueError("OCR 语言包参数无效。")
 
-    with Image.open(io.BytesIO(image_bytes)) as raw_im:
-        im = ImageOps.exif_transpose(raw_im).convert("L")
-        im = ImageOps.autocontrast(im, cutoff=1)
-        longest = max(im.width, im.height)
-        if 0 < longest < 1800:
-            scale = min(2.0, 1800.0 / longest)
-            im = im.resize(
-                (max(1, int(im.width * scale)), max(1, int(im.height * scale))),
-                Image.Resampling.LANCZOS,
-            )
-        img_w, img_h = im.size
-        with tempfile.TemporaryDirectory() as tmp:
-            img_path = Path(tmp) / "page.png"
-            im.save(img_path, "PNG")
-            primary_tsv = _invoke_tesseract(exe, img_path, lang)
-            blocks = parse_tesseract_tsv(primary_tsv, img_w, img_h)
+    lang_parts = [p for p in lang.split("+") if p]
+    horiz_parts = [p for p in lang_parts if p != "jpn_vert"]
+    horiz_lang = "+".join(horiz_parts) if horiz_parts else lang
 
-            if "jpn_vert" in lang and lang != "jpn_vert":
+    with Image.open(io.BytesIO(image_bytes)) as raw_im:
+        im_rgb = ImageOps.exif_transpose(raw_im).convert("RGB")
+        bubbles = detect_speech_bubbles(im_rgb)
+
+        blocks: list[dict[str, Any]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+
+            # Pass 1: Isolated per-bubble OCR (inspired by BallonsTranslator / manga-image-translator)
+            for idx, bubble in enumerate(bubbles):
+                ox1, oy1, ox2, oy2 = bubble["crop"]
+                crop = im_rgb.crop((ox1, oy1, ox2, oy2)).convert("L")
+                crop = ImageOps.autocontrast(crop, cutoff=1)
+                cw, ch = crop.size
+                longest_crop = max(cw, ch)
+                if 0 < longest_crop < 260:
+                    sc = min(3.0, 260.0 / longest_crop)
+                    crop = crop.resize(
+                        (max(1, int(cw * sc)), max(1, int(ch * sc))),
+                        Image.Resampling.LANCZOS,
+                    )
+                    cw, ch = crop.size
+                crop_path = tmp_dir / f"b{idx}.png"
+                crop.save(crop_path, "PNG")
+                use_vert = bool(bubble["vertical"] and "jpn_vert" in lang_parts)
                 try:
-                    vert_tsv = _invoke_tesseract(exe, img_path, "jpn_vert")
+                    tsv = _invoke_tesseract(
+                        exe,
+                        crop_path,
+                        "jpn_vert" if use_vert else horiz_lang,
+                        psm="5" if use_vert else "6",
+                    )
+                    orig = _extract_bubble_text(tsv, cw, ch, min_conf=40.0)
+                except Exception:
+                    continue
+                if not orig:
+                    continue
+                blocks.append(
+                    {
+                        "x": bubble["x"],
+                        "y": bubble["y"],
+                        "w": bubble["w"],
+                        "h": bubble["h"],
+                        "orig": orig,
+                        "trans": "",
+                        "in_bubble": True,
+                        "bg": bubble["bg"],
+                        "fg": "#111111",
+                        "vertical": bool(bubble["vertical"]),
+                    }
+                )
+
+            # Pass 2: Full-page sparse fallback for unboxed/floating text
+            im = im_rgb.convert("L")
+            im = ImageOps.autocontrast(im, cutoff=1)
+            longest = max(im.width, im.height)
+            if 0 < longest < 1800:
+                scale = min(2.0, 1800.0 / longest)
+                im = im.resize(
+                    (max(1, int(im.width * scale)), max(1, int(im.height * scale))),
+                    Image.Resampling.LANCZOS,
+                )
+            img_w, img_h = im.size
+            img_path = tmp_dir / "page.png"
+            im.save(img_path, "PNG")
+            primary_tsv = _invoke_tesseract(exe, img_path, lang, psm="11")
+            fallback_blocks = parse_tesseract_tsv(primary_tsv, img_w, img_h)
+
+            if "jpn_vert" in lang_parts and lang != "jpn_vert":
+                try:
+                    vert_tsv = _invoke_tesseract(exe, img_path, "jpn_vert", psm="11")
                     vert_blocks = parse_tesseract_tsv(vert_tsv, img_w, img_h)
                     for vb in vert_blocks:
-                        if all(_bbox_iou(vb, existing) < 0.25 for existing in blocks):
-                            blocks.append(vb)
-                    blocks.sort(key=lambda b: (round(b["y"] / 12.0), -b["x"]))
+                        if all(_bbox_iou(vb, existing) < 0.25 for existing in fallback_blocks):
+                            fallback_blocks.append(vb)
                 except Exception:
                     pass
+
+            for fb in fallback_blocks:
+                if all(_bbox_iou(fb, existing) < 0.20 for existing in blocks):
+                    blocks.append(
+                        {
+                            **fb,
+                            "in_bubble": False,
+                            "bg": "",
+                            "fg": "",
+                            "vertical": False,
+                        }
+                    )
+
+            blocks.sort(key=lambda b: (round(b["y"] / 12.0), -b["x"]))
             return blocks
 
 
@@ -990,16 +1267,25 @@ class TranslationService:
                 y = _clamp(float(item.get("y", 0)), 0.0, 98.0)
                 w = _clamp(float(item.get("w", 10)), 2.0, 100.0 - x)
                 h = _clamp(float(item.get("h", 6)), 2.0, 100.0 - y)
-                cleaned.append(
-                    {
-                        "x": round(x, 2),
-                        "y": round(y, 2),
-                        "w": round(w, 2),
-                        "h": round(h, 2),
-                        "orig": orig,
-                        "trans": trans[:1000],
-                    }
-                )
+                entry_blk: dict[str, Any] = {
+                    "x": round(x, 2),
+                    "y": round(y, 2),
+                    "w": round(w, 2),
+                    "h": round(h, 2),
+                    "orig": orig,
+                    "trans": trans[:1000],
+                }
+                if "in_bubble" in item:
+                    entry_blk["in_bubble"] = bool(item.get("in_bubble"))
+                bg_val = str(item.get("bg", "")).strip()
+                if re.fullmatch(r"#[0-9a-fA-F]{3,6}", bg_val):
+                    entry_blk["bg"] = bg_val
+                fg_val = str(item.get("fg", "")).strip()
+                if re.fullmatch(r"#[0-9a-fA-F]{3,6}", fg_val):
+                    entry_blk["fg"] = fg_val
+                if "vertical" in item:
+                    entry_blk["vertical"] = bool(item.get("vertical"))
+                cleaned.append(entry_blk)
         except Exception as exc:
             return fail(str(exc) or "无效的译文数据。", 400)
 

@@ -29,6 +29,7 @@ let autoTranslate = false;
 let transStatusTimer = null;
 const translatingKeys = new Set();
 let privateItems = new Set();
+let itemSources = {};
 let activeSettingsTab = "";
 let progressTimers = new Map();
 let batchMode = false;
@@ -259,6 +260,7 @@ function offline() {
   selectedKeys.clear();
   pageTranslations.clear();
   privateItems.clear();
+  itemSources = {};
   autoTranslate = false;
   translatingKeys.clear();
   setTransStatus("");
@@ -378,7 +380,12 @@ function updateHeaderState() {
   const activeLib = (me.libraries || []).find(
     (x) => me.library_id != null && String(x.id) === String(me.library_id)
   );
-  const libLabel = activeLib?.name || folder || "已连接";
+  const libLabel =
+    me.library_id === "virtual:all"
+      ? "全部书库"
+      : me.library_id === "virtual:private"
+      ? "仅独立空间"
+      : activeLib?.name || folder || "已连接";
   $("state").className = "on";
   $("state").textContent = me.private_mode && me.lib_private ? `独立空间 · ${libLabel}` : libLabel;
 }
@@ -398,11 +405,13 @@ async function poll(id) {
   if (!items.length) {
     catalog = {};
     parsedMeta = {};
+    itemSources = {};
     progress = j.lib_private ? {} : JSON.parse(store["progress:" + me.name] || "{}");
   }
   shelves = j.shelves || [];
   Object.assign(catalog, j.meta || {});
   Object.assign(parsedMeta, j.parsed || {});
+  Object.assign(itemSources, j.item_sources || {});
   if (j.progress) mergeServerProgress(j.progress);
   for (const b of j.items) items.push(b);
   folder = j.folder;
@@ -455,6 +464,9 @@ function badgeList(box, m, itemKey = "") {
   if (me?.private_mode && itemKey && privateItems.has(itemKey)) {
     box.append(make("span", "privItemBadge", "独立空间"));
   }
+  if (me?.library_id?.startsWith("virtual:") && itemKey && itemSources[itemKey]) {
+    box.append(make("span", "sourceBadge", itemSources[itemKey]));
+  }
   if (m.shelf) box.append(make("span", "shelfBadge", m.shelf));
   if (m.lang) box.append(make("span", "langBadge", m.lang));
   for (const tag of m.tags) box.append(make("span", "tag", "# " + tag));
@@ -493,6 +505,7 @@ function resetLibrary() {
   $("langFilter").value = "";
   catalog = {};
   parsedMeta = {};
+  itemSources = {};
   shelves = [];
 }
 
@@ -663,7 +676,7 @@ function draw() {
   }
 
   $("manageShelf").hidden = !activeShelf || activeShelf === FAV_SHELF;
-  $("uploadBtn").hidden = !me?.editor;
+  $("uploadBtn").hidden = !me?.editor || !!me?.library_id?.startsWith("virtual:");
   $("sectionName").textContent =
     activeShelf === null
       ? sectionLabels[filter]
@@ -767,6 +780,9 @@ function draw() {
       );
       if (me?.private_mode && privateItems.has(key)) {
         card.append(make("span", "docPrivBadge", "独立空间"));
+      }
+      if (me?.library_id?.startsWith("virtual:") && itemSources[key]) {
+        card.append(make("span", "docSourceBadge", itemSources[key]));
       }
       card.onclick = () => openDoc(b);
       frag.append(card);
@@ -1250,10 +1266,24 @@ function applyTranslationToWrap(wrap, key, pageNum) {
     div.style.top = blk.y + "%";
     div.style.width = blk.w + "%";
     div.style.height = blk.h + "%";
-    const textLen = Math.max(1, (blk.trans || "").length);
-    const areaFactor = Math.sqrt(Math.max(12, blk.w * blk.h) / textLen);
-    const computedPx = Math.max(9.5, Math.min(15, 7 + areaFactor * 1.15));
-    div.style.fontSize = computedPx.toFixed(1) + "px";
+    if (blk.in_bubble) {
+      div.classList.add("inBubble");
+      if (blk.bg) div.style.setProperty("--bubble-bg", blk.bg);
+      if (blk.fg) div.style.setProperty("--bubble-fg", blk.fg);
+      if (
+        blk.vertical &&
+        blk.h > blk.w * 1.25 &&
+        /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(blk.trans || "")
+      ) {
+        div.classList.add("verticalText");
+      }
+      requestAnimationFrame(() => fitBubbleFont(div));
+    } else {
+      const textLen = Math.max(1, (blk.trans || "").length);
+      const areaFactor = Math.sqrt(Math.max(12, blk.w * blk.h) / textLen);
+      const computedPx = Math.max(9.5, Math.min(15, 7 + areaFactor * 1.15));
+      div.style.fontSize = computedPx.toFixed(1) + "px";
+    }
     div.title = (blk.orig ? "原文：" + blk.orig + "\n" : "") + "点击手动校对译文";
     div.onclick = (e) => {
       e.stopPropagation();
@@ -1261,6 +1291,24 @@ function applyTranslationToWrap(wrap, key, pageNum) {
     };
     layer.append(div);
   }
+}
+
+function fitBubbleFont(el) {
+  if (!el || !el.isConnected || el.clientWidth < 8 || el.clientHeight < 8) return;
+  let lo = 9;
+  let hi = 22;
+  let best = lo;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    el.style.fontSize = mid + "px";
+    if (el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  el.style.fontSize = best + "px";
 }
 
 async function translatePageSilent(targetBook, pageNum, force = false) {
@@ -1966,20 +2014,59 @@ async function switchLibrary(item) {
   }
 }
 
+function getDisplayLibraries() {
+  const real = me?.libraries || [];
+  const hasReady = real.some((x) => x.exists !== false);
+  const out = [];
+  if (hasReady) {
+    out.push({
+      id: "virtual:all",
+      name: "全部书库",
+      protocol: "all",
+      path: "聚合查看所有已就绪书库",
+      is_private: false,
+      exists: true,
+      virtual: true,
+    });
+    if (me?.private_mode) {
+      out.push({
+        id: "virtual:private",
+        name: "仅独立空间",
+        protocol: "vault",
+        path: "仅查看独立空间书库与单本归入的作品",
+        is_private: true,
+        exists: true,
+        virtual: true,
+      });
+    }
+  }
+  return out.concat(real);
+}
+
 function renderQuickLibraries() {
   const box = $("quickLibs");
   box.replaceChildren();
-  const list = me?.libraries || [];
+  const list = getDisplayLibraries();
   if (!list.length) {
     box.hidden = true;
     return;
   }
   box.hidden = false;
   for (const item of list) {
-    const btn = make("button", "quickLibBtn" + (item.is_private ? " isPrivate" : ""));
+    const cls =
+      "quickLibBtn" +
+      (item.is_private ? " isPrivate" : "") +
+      (item.virtual ? " virtualLibBtn" : "");
+    const btn = make("button", cls);
     btn.type = "button";
     btn.disabled = item.protocol === "local" && item.exists === false;
-    const tag = item.is_private ? "私密" : item.protocol.toUpperCase();
+    const tag = item.virtual
+      ? item.is_private
+        ? "独立聚合"
+        : "聚合"
+      : item.is_private
+      ? "私密"
+      : item.protocol.toUpperCase();
     btn.append(
       make("span", "libName", item.name),
       make("span", "libBadge", item.exists === false ? "待挂载" : tag)
@@ -1994,7 +2081,7 @@ function renderLibrarySwitcher() {
   const area = $("libSwitchArea");
   const box = $("libSwitchList");
   box.replaceChildren();
-  const list = me?.libraries || [];
+  const list = getDisplayLibraries();
   if (!list.length) {
     area.hidden = true;
     return;
@@ -2002,17 +2089,26 @@ function renderLibrarySwitcher() {
   area.hidden = false;
   for (const item of list) {
     const active = me?.library_id != null && String(me.library_id) === String(item.id);
-    const btn = make(
-      "button",
-      (active ? "selected " : "") + (item.is_private ? "isPrivate" : "")
-    );
+    const cls =
+      (active ? "selected " : "") +
+      (item.is_private ? "isPrivate " : "") +
+      (item.virtual ? "virtualLibBtn" : "");
+    const btn = make("button", cls.trim());
     btn.type = "button";
     btn.disabled = item.protocol === "local" && item.exists === false;
     const label = make("span", "shelfLabel", item.name);
     const badge = make(
       "span",
       "number",
-      item.exists === false ? "待挂载" : item.is_private ? "私密" : item.protocol.toUpperCase()
+      item.virtual
+        ? item.is_private
+          ? "独立"
+          : "全部"
+        : item.exists === false
+        ? "待挂载"
+        : item.is_private
+        ? "私密"
+        : item.protocol.toUpperCase()
     );
     btn.append(label, badge);
     btn.title = item.path;

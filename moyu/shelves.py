@@ -58,6 +58,14 @@ def _is_private_lib(request: web.Request) -> bool:
     return bool(session.get("private_mode") and session.get("lib_private"))
 
 
+def _is_key_private_in_session(request: web.Request, key: str) -> bool:
+    session = request["a"]
+    if not session.get("private_mode"):
+        return False
+    lib = request.get("lib")
+    return bool(session.get("lib_private") or (lib is not None and lib.is_key_private(key)))
+
+
 class ShelfService:
     """Manages per-user shelves, catalog entries, favorites, bookmarks, progress, and thumbnails."""
 
@@ -326,7 +334,9 @@ class ShelfService:
 
         with self.db.conn:
             if action == "add":
-                priv_flag = int(_is_private_lib(request) or self.is_item_private(owner, key))
+                priv_flag = int(
+                    _is_key_private_in_session(request, key) or self.is_item_private(owner, key)
+                )
                 self.db.execute(
                     "INSERT OR REPLACE INTO bookmarks(owner, book, page, note, stamp, is_private) "
                     "VALUES(?, ?, ?, ?, ?, ?)",
@@ -367,7 +377,9 @@ class ShelfService:
         except Exception:
             return fail("无效的阅读进度参数。", 400)
 
-        priv_flag = int(_is_private_lib(request) or self.is_item_private(owner, key))
+        priv_flag = int(
+            _is_key_private_in_session(request, key) or self.is_item_private(owner, key)
+        )
         with self.db.conn:
             existing = self.db.execute(
                 "SELECT stamp, COALESCE(is_private, 0) AS is_private FROM progress "
@@ -479,7 +491,10 @@ class ShelfService:
                             "lang": field("lang", 32),
                             "favorite": fav,
                         },
-                        is_private=int(is_priv or self.is_item_private(owner, key)),
+                        is_private=int(
+                            _is_key_private_in_session(request, key)
+                            or self.is_item_private(owner, key)
+                        ),
                     )
                     touched_keys = [key]
                 elif action == "favorite":
@@ -497,7 +512,10 @@ class ShelfService:
                         owner,
                         key,
                         existing,
-                        is_private=int(is_priv or self.is_item_private(owner, key)),
+                        is_private=int(
+                            _is_key_private_in_session(request, key)
+                            or self.is_item_private(owner, key)
+                        ),
                     )
                     touched_keys = [key]
                 elif action == "batch":
