@@ -12,11 +12,12 @@ services:
       - "${MOYU_PORT:-8443}:8443"
     volumes:
       - moyu_data:/var/lib/moyu
-      # 多用户统一挂载约定：/library 为全局根上限，admin 默认书库为 /library/admin
-      - ./library/admin:/library/admin
-      # 其他用户与公共书库按需追加（容器内路径也可先在 Web 后台登记，显示「待挂载」后回来补挂载）：
-      # - /vol1/alice_books:/library/alice
-      # - /vol2/public_books:/library/shared:ro
+      # 多用户统一挂载约定：/library 为全局根上限，admin 默认书库为 /library/admin/default
+      - ./library/admin/default:/library/admin/default
+      # 其他用户与公共书库按需追加（容器内路径也可先在 Web 后台登记，显示「未就绪」后回来补挂载）：
+      # - /vol1/alice_books:/library/alice/default
+      # - /vol2/alice_vault:/library/alice/vault
+      # - /vol3/public_books:/library/shared:ro
       # 普通用户默认受 MOYU_DEFAULT_USER_LOCAL_ROOTS=none 拦截，不会看到管理员或他人书库。
     environment:
       TZ: ${TZ:-Asia/Shanghai}
@@ -24,30 +25,12 @@ services:
       MOYU_PORT: "8443"
       MOYU_STATE_DIR: /var/lib/moyu
       MOYU_LOCAL_ROOTS: ${MOYU_LOCAL_ROOTS:-/library}
-      MOYU_DEFAULT_USER_LOCAL_ROOTS: ${MOYU_DEFAULT_USER_LOCAL_ROOTS:-none}
       MOYU_OFFICE_SOCKET: /run/moyu-office/convert
       MOYU_ADMIN_PASSWORD: ${MOYU_ADMIN_PASSWORD:-}
-      MOYU_ALLOWED_CLIENT_NETS: ${MOYU_ALLOWED_CLIENT_NETS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8}
-      MOYU_ALLOWED_NAS_NETS: ${MOYU_ALLOWED_NAS_NETS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
-      MOYU_ALLOW_PUBLIC_WEBDAV: ${MOYU_ALLOW_PUBLIC_WEBDAV:-false}
-      MOYU_WEBDAV_VERIFY_TLS: ${MOYU_WEBDAV_VERIFY_TLS:-true}
-      MOYU_ALLOWED_HOSTS: ${MOYU_ALLOWED_HOSTS:-}
-      MOYU_CERT_SANS: ${MOYU_CERT_SANS:-}
       MOYU_TLS_ENABLED: ${MOYU_TLS_ENABLED:-false}
-      MOYU_TRUST_PROXY: ${MOYU_TRUST_PROXY:-false}
-      MOYU_COOKIE_SECURE: ${MOYU_COOKIE_SECURE:-}
-      MOYU_TRANSLATE_ENGINE: ${MOYU_TRANSLATE_ENGINE:-ocr_mt}
-      MOYU_TRANSLATE_OCR_LANG: ${MOYU_TRANSLATE_OCR_LANG:-jpn+jpn_vert+eng}
-      MOYU_TRANSLATE_MT_PROVIDER: ${MOYU_TRANSLATE_MT_PROVIDER:-deeplx}
-      MOYU_TRANSLATE_MT_BASE: ${MOYU_TRANSLATE_MT_BASE:-}
-      MOYU_TRANSLATE_MT_KEY: ${MOYU_TRANSLATE_MT_KEY:-}
-      MOYU_TRANSLATE_MT_APP_ID: ${MOYU_TRANSLATE_MT_APP_ID:-}
-      MOYU_TRANSLATE_MANGA_BASE: ${MOYU_TRANSLATE_MANGA_BASE:-}
-      MOYU_TRANSLATE_API_BASE: ${MOYU_TRANSLATE_API_BASE:-}
-      MOYU_TRANSLATE_API_KEY: ${MOYU_TRANSLATE_API_KEY:-}
-      MOYU_TRANSLATE_MODEL: ${MOYU_TRANSLATE_MODEL:-gpt-4o-mini}
-      MOYU_TRANSLATE_TARGET_LANG: ${MOYU_TRANSLATE_TARGET_LANG:-简体中文}
-      MOYU_LOG_LEVEL: ${MOYU_LOG_LEVEL:-INFO}
+      # 反向代理、客户端/NAS 网段、WebDAV 策略、新用户默认目录、日志级别与翻译引擎
+      # 均可在启动后于网页「管理中心 → 网络与安全 / 翻译与日志」中热更新（无需重启容器）；
+      # 如需通过环境变量预设初始默认值，可参考 .env.example 按需追加。
     cap_drop:
       - ALL
     security_opt:

@@ -30,7 +30,8 @@ def _safe_member_name(member: str) -> str:
     if (
         not cleaned
         or cleaned.startswith(("/", "-"))
-        or "\x00" in cleaned
+        or (len(cleaned) >= 2 and cleaned[1] == ":")
+        or any(ord(ch) < 32 for ch in cleaned)
         or any(part in ("..", "") for part in cleaned.split("/") if part)
     ):
         raise ValueError("压缩包成员路径无效。")
@@ -47,9 +48,11 @@ class ArchiveHandle:
         *,
         zip_obj: zipfile.ZipFile | None = None,
         disk_path: Path | None = None,
+        owns_zip: bool = True,
     ) -> None:
         self._zip = zip_obj
         self._disk_path = disk_path
+        self._owns_zip = owns_zip
         self._tool: tuple[str, str] | None = None
 
     def _require_tool(self) -> tuple[str, str]:
@@ -71,9 +74,10 @@ class ArchiveHandle:
             ]
         assert self._disk_path is not None
         kind, exe = self._require_tool()
+        resolved_path = str(self._disk_path.resolve())
         if kind == "7z":
             proc = subprocess.run(
-                [exe, "l", "-slt", "-ba", "--", str(self._disk_path)],
+                [exe, "l", "-slt", "-ba", "--", resolved_path],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -97,7 +101,7 @@ class ArchiveHandle:
             return files
 
         proc = subprocess.run(
-            [exe, "-tf", str(self._disk_path)],
+            [exe, "-tf", resolved_path],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -125,10 +129,11 @@ class ArchiveHandle:
         assert self._disk_path is not None
         safe = _safe_member_name(member)
         kind, exe = self._require_tool()
+        resolved_path = str(self._disk_path.resolve())
         cmd = (
-            [exe, "x", "-so", "--", str(self._disk_path), safe]
+            [exe, "x", "-so", "--", resolved_path, safe]
             if kind == "7z"
-            else [exe, "-xOf", str(self._disk_path), "--", safe]
+            else [exe, "-xOf", resolved_path, "--", safe]
         )
         proc = subprocess.run(cmd, capture_output=True, timeout=30, check=True)
         if len(proc.stdout) > max_bytes:
@@ -136,9 +141,9 @@ class ArchiveHandle:
         return proc.stdout
 
     def close(self) -> None:
-        if self._zip is not None:
+        if self._zip is not None and self._owns_zip:
             self._zip.close()
-            self._zip = None
+        self._zip = None
 
 
 def open_bytes_zip(data: bytes) -> ArchiveHandle:

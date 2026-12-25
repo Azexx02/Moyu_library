@@ -27,6 +27,7 @@ from moyu.storage import (
     detect_protocol,
     list_local_subdirs,
 )
+from moyu.sysconfig import SystemConfigService
 from moyu.translate import TranslationService
 
 ALLOWED_UPLOAD_EXTS = frozenset(DOC_EXTS + ALL_ARCHIVE_EXTS)
@@ -42,6 +43,7 @@ LIBRARY_SOURCES_KEY = web.AppKey("library_sources", LibrarySourceService)
 SHELVES_KEY = web.AppKey("shelves", ShelfService)
 DOCUMENTS_KEY = web.AppKey("documents", DocumentService)
 TRANSLATOR_KEY = web.AppKey("translator", TranslationService)
+SYSCONFIG_KEY = web.AppKey("sysconfig", SystemConfigService)
 
 PUBLIC_PATHS = frozenset(
     {"/", "/app.js", "/style.css", "/signin", "/manifest.json", "/icon.svg", "/sw.js"}
@@ -60,6 +62,7 @@ NO_LIB_PATHS = frozenset(
         "/libraries",
         "/libraries/delete",
         "/translate/config",
+        "/system/config",
         "/sessions",
         "/audit",
         "/profile/export",
@@ -169,6 +172,7 @@ def create_app(config: Config | None = None) -> web.Application:
     """Create and configure the Moyu aiohttp web application."""
     cfg = config or Config.from_env()
     db = Database(cfg.state_dir)
+    sysconfig = SystemConfigService(db, cfg)
     library_sources = LibrarySourceService(db, cfg)
     accounts = AccountService(db, cfg, library_sources=library_sources)
     shelves = ShelfService(db)
@@ -176,7 +180,7 @@ def create_app(config: Config | None = None) -> web.Application:
     translator = TranslationService(db, cfg)
 
     attempts: dict[str, list[float]] = collections.defaultdict(list)
-    image_limits = asyncio.Semaphore(6)
+    image_limits = asyncio.Semaphore(10)
 
     @web.middleware
     async def guard(request: web.Request, handler):
@@ -217,7 +221,7 @@ def create_app(config: Config | None = None) -> web.Application:
                     cfg.trust_proxy,
                 )
                 return fail(
-                    "请求同源校验失败：如通过反向代理访问，请设置 MOYU_TRUST_PROXY=true "
+                    "请求同源校验失败：如通过反向代理访问，请在「管理中心 → 网络与安全」开启信任反代（或设置 MOYU_TRUST_PROXY=true）"
                     "并确保反代透传 Host 与 X-Forwarded-Proto 请求头。",
                     403,
                 )
@@ -225,7 +229,7 @@ def create_app(config: Config | None = None) -> web.Application:
         if request.path not in PUBLIC_PATHS:
             if not accounts.authenticate(request):
                 return fail("请先验证访问密码。", 401)
-            if request.path not in NO_LIB_PATHS:
+            if request.path not in NO_LIB_PATHS and not request.path.startswith("/libraries/"):
                 lib = request["a"].get("lib")
                 if not lib:
                     return fail("请先连接书库。", 428)
@@ -233,9 +237,9 @@ def create_app(config: Config | None = None) -> web.Application:
                 request["lib"] = lib
 
         response = await handler(request)
+        response.headers.setdefault("Cache-Control", "no-store")
         response.headers.update(
             {
-                "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
                 "X-Frame-Options": "DENY",
                 "Content-Security-Policy": CSP,
@@ -247,9 +251,18 @@ def create_app(config: Config | None = None) -> web.Application:
     async def health(_request: web.Request) -> web.Response:
         return web.json_response({"status": "ok"})
 
-    async def handle_static(request: web.Request) -> web.FileResponse:
+    async def handle_static(request: web.Request) -> web.StreamResponse:
         name = request.path[1:] or "index.html"
-        return web.FileResponse(STATIC_DIR / name)
+        file_path = STATIC_DIR / name
+        try:
+            st = file_path.stat()
+        except OSError:
+            return web.FileResponse(file_path)
+        etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        headers = {"ETag": etag, "Cache-Control": "no-cache"}
+        if request.headers.get("If-None-Match") == etag:
+            return web.Response(status=304, headers=headers)
+        return web.FileResponse(file_path, headers=headers)
 
     async def handle_connect(request: web.Request) -> web.Response:
         now = time.monotonic()
@@ -279,7 +292,7 @@ def create_app(config: Config | None = None) -> web.Application:
                 if only_private and not request["a"].get("private_mode"):
                     return fail("仅在独立空间下可查看。", 403)
                 priv_keys_now = shelves.private_item_keys(request["u"]["name"])
-                candidates = library_sources.list_connectable_for_virtual(
+                candidates, faults = library_sources.list_virtual_sources(
                     request["u"],
                     request["a"],
                     only_private=only_private,
@@ -305,9 +318,18 @@ def create_app(config: Config | None = None) -> web.Application:
                             sub_backend,
                             max_image_bytes=cfg.max_image_bytes,
                             max_archive_bytes=cfg.max_archive_bytes,
+                            is_shared=bool(entry.get("is_shared")),
                         )
                         sub_sources.append((entry["name"], bool(entry["is_private"]), sub_lib))
-                    except Exception:
+                    except Exception as exc:
+                        faults.append(
+                            {
+                                "name": entry["name"],
+                                "protocol": entry["protocol"],
+                                "path": entry["path"],
+                                "error": str(exc).strip() or "存储源连接失败",
+                            }
+                        )
                         continue
                 if not sub_sources:
                     return fail(
@@ -320,6 +342,7 @@ def create_app(config: Config | None = None) -> web.Application:
                     sub_sources,
                     display_name="仅独立空间" if only_private else "全部书库",
                     only_private=only_private,
+                    initial_errors=faults,
                 )
                 session = request["a"]
                 if session not in accounts.logins.values():
@@ -330,6 +353,7 @@ def create_app(config: Config | None = None) -> web.Application:
                     asyncio.create_task(asyncio.to_thread(prev_lib.disconnect))
                 session["lib"] = comp_lib
                 session["lib_private"] = only_private
+                session["lib_shared"] = False
                 session["library_id"] = raw_lib_id
                 comp_lib.task = asyncio.create_task(comp_lib.scan())
                 return accounts.user_info_response(session)
@@ -338,12 +362,84 @@ def create_app(config: Config | None = None) -> web.Application:
                 resolved_lib = library_sources.resolve_for_connect(
                     request["u"], request["a"], raw_lib_id
                 )
+                sources_list = resolved_lib.get("sources") or [resolved_lib]
+                is_private_conn = bool(resolved_lib["is_private"])
+                is_shared_conn = bool(resolved_lib.get("is_shared"))
+                connected_lib_id = str(resolved_lib["id"])
+                if len(sources_list) > 1:
+                    sub_sources_multi: list[tuple[str, bool, Library]] = []
+                    faults_multi: list[dict[str, str]] = []
+                    for src in sources_list:
+                        if src["protocol"] == "local" and not src.get("exists", True):
+                            faults_multi.append(
+                                {
+                                    "name": resolved_lib["name"],
+                                    "protocol": src["protocol"],
+                                    "path": src["path"],
+                                    "error": "本地目录不存在或尚未挂载",
+                                }
+                            )
+                            continue
+                        try:
+                            src_roots = (
+                                (*eff_local_roots, Path(src["path"]))
+                                if src["protocol"] == "local" and src.get("allow_assigned_local")
+                                else eff_local_roots
+                            )
+                            sub_backend = create_backend(
+                                src["path"],
+                                src["login"],
+                                src["pw"],
+                                cfg,
+                                src["protocol"],
+                                allowed_local_roots=src_roots,
+                            )
+                            sub_lib = Library(
+                                sub_backend,
+                                max_image_bytes=cfg.max_image_bytes,
+                                max_archive_bytes=cfg.max_archive_bytes,
+                                is_shared=is_shared_conn,
+                            )
+                            sub_sources_multi.append(
+                                (resolved_lib["name"], is_private_conn, sub_lib)
+                            )
+                        except Exception as exc:
+                            faults_multi.append(
+                                {
+                                    "name": resolved_lib["name"],
+                                    "protocol": src["protocol"],
+                                    "path": src["path"],
+                                    "error": str(exc).strip() or "存储源连接失败",
+                                }
+                            )
+                    if not sub_sources_multi:
+                        first_err = faults_multi[0]["error"] if faults_multi else "没有可用的存储源。"
+                        return fail(f"连接失败：{first_err}")
+                    recent.append(now)
+                    comp_lib = CompositeLibrary(
+                        sub_sources_multi,
+                        display_name=resolved_lib["name"],
+                        only_private=False,
+                        initial_errors=faults_multi,
+                    )
+                    session = request["a"]
+                    if session not in accounts.logins.values():
+                        await asyncio.to_thread(comp_lib.disconnect)
+                        return fail("请重新登录。", 401)
+                    prev_lib = session.pop("lib", None)
+                    if prev_lib:
+                        asyncio.create_task(asyncio.to_thread(prev_lib.disconnect))
+                    session["lib"] = comp_lib
+                    session["lib_private"] = is_private_conn
+                    session["lib_shared"] = is_shared_conn
+                    session["library_id"] = connected_lib_id
+                    comp_lib.task = asyncio.create_task(comp_lib.scan())
+                    return accounts.user_info_response(session)
+
                 proto = resolved_lib["protocol"]
                 raw_path = resolved_lib["path"]
                 user = resolved_lib["login"]
                 pw = resolved_lib["pw"]
-                is_private_conn = bool(resolved_lib["is_private"])
-                connected_lib_id = str(resolved_lib["id"])
                 if proto == "local" and resolved_lib.get("allow_assigned_local"):
                     eff_local_roots = (*eff_local_roots, Path(raw_path))
             else:
@@ -392,10 +488,16 @@ def create_app(config: Config | None = None) -> web.Application:
             )
 
         recent.append(now)
+        is_shared_single = (
+            bool(resolved_lib.get("is_shared"))
+            if raw_lib_id
+            else bool(save_lib_after and payload.get("is_public") and not is_private_conn)
+        )
         lib = Library(
             backend,
             max_image_bytes=cfg.max_image_bytes,
             max_archive_bytes=cfg.max_archive_bytes,
+            is_shared=is_shared_single,
         )
         try:
             first = await asyncio.wait_for(asyncio.to_thread(lib.folder, lib.path), 20)
@@ -419,6 +521,7 @@ def create_app(config: Config | None = None) -> web.Application:
             asyncio.create_task(asyncio.to_thread(prev_lib.disconnect))
         session["lib"] = lib
         session["lib_private"] = is_private_conn
+        session["lib_shared"] = is_shared_single
         session["library_id"] = connected_lib_id
 
         if save_lib_after and not raw_lib_id:
@@ -438,6 +541,7 @@ def create_app(config: Config | None = None) -> web.Application:
                         "login": user,
                         "pw": pw if payload.get("save") else "",
                         "owner": request["u"]["name"],
+                        "is_public": bool(payload.get("is_public")) and not is_private_conn,
                         "is_private": is_private_conn,
                     },
                 )
@@ -461,6 +565,7 @@ def create_app(config: Config | None = None) -> web.Application:
         session = request["a"]
         lib = session.pop("lib", None)
         session["lib_private"] = False
+        session["lib_shared"] = False
         session["library_id"] = None
         if lib:
             asyncio.create_task(asyncio.to_thread(lib.disconnect))
@@ -477,6 +582,8 @@ def create_app(config: Config | None = None) -> web.Application:
         include_private = bool(private_mode and request["a"].get("lib_private"))
         priv_keys = shelves.private_item_keys(owner)
         is_composite = isinstance(lib, CompositeLibrary)
+        is_virtual = str(request["a"].get("library_id") or "").startswith("virtual:")
+        show_priv_data = bool(include_private or (private_mode and is_virtual))
 
         if is_composite and lib.only_private:
             visible_items = [
@@ -495,12 +602,12 @@ def create_app(config: Config | None = None) -> web.Application:
             if item[2] and item[0] in lib.parsed
         }
         effective_priv_keys = set(priv_keys)
-        if is_composite and private_mode:
+        if is_virtual and private_mode:
             effective_priv_keys |= {
                 k for k, info in lib.item_sources.items() if info.get("is_private")
             }
         extra_priv = (
-            effective_priv_keys if (private_mode and not include_private) else None
+            effective_priv_keys if (private_mode and not show_priv_data) else None
         )
         item_sources = (
             {
@@ -508,31 +615,43 @@ def create_app(config: Config | None = None) -> web.Application:
                 for item in batch
                 if item[0] in lib.item_sources
             }
-            if is_composite
+            if is_virtual
             else {}
         )
         return web.json_response(
             {
                 "items": batch,
-                "shelves": shelves.names(owner, include_private=include_private),
+                "shelves": shelves.names(owner, include_private=show_priv_data),
                 "meta": shelves.lookup(
                     owner,
                     batch,
-                    include_private=include_private,
+                    include_private=show_priv_data,
                     extra_private_keys=extra_priv,
                 ),
                 "parsed": parsed_slice,
                 "progress": (
                     shelves.get_progress(
                         owner,
-                        include_private=include_private,
+                        include_private=show_priv_data,
                         extra_private_keys=extra_priv,
                     )
                     if start == 0
                     else {}
                 ),
+                "private_progress": (
+                    sorted(shelves.private_progress_keys(owner))
+                    if (private_mode and start == 0)
+                    else []
+                ),
                 "private_items": sorted(effective_priv_keys) if private_mode else [],
+                "lib_shared": bool(request["a"].get("lib_shared")),
+                "shared_items": (
+                    [item[0] for item in batch if lib.is_key_shared(item[0])]
+                    if is_virtual
+                    else []
+                ),
                 "item_sources": item_sources,
+                "source_errors": list(getattr(lib, "source_errors", [])),
                 "busy": lib.busy,
                 "errors": lib.errors,
                 "folder": lib.display_name,
@@ -584,6 +703,19 @@ def create_app(config: Config | None = None) -> web.Application:
             if request.query.get("download") == "1" and index > 0:
                 fname = urllib.parse.quote(book.files[index - 1].split("/")[-1])
                 resp.headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{fname}"
+                resp.headers["Cache-Control"] = "no-store"
+            elif request["a"].get("private_mode"):
+                resp.headers["Cache-Control"] = "no-store"
+            else:
+                size = len(resp.body) if isinstance(resp.body, (bytes, bytearray)) else 0
+                etag = f'W/"i-{key}-{index}-{size}"'
+                if request.headers.get("If-None-Match") == etag:
+                    return web.Response(
+                        status=304,
+                        headers={"ETag": etag, "Cache-Control": "private, max-age=300"},
+                    )
+                resp.headers["ETag"] = etag
+                resp.headers["Cache-Control"] = "private, max-age=300"
             return resp
         except Exception:
             return fail("图片读取失败", 404)
@@ -628,8 +760,10 @@ def create_app(config: Config | None = None) -> web.Application:
         if not (request["u"]["admin"] or request["u"]["editor"]):
             return fail("此账号没有上传权限。", 403)
         lib = request["lib"]
-        if isinstance(lib, CompositeLibrary):
+        is_virtual = str(request["a"].get("library_id") or "").startswith("virtual:")
+        if isinstance(lib, CompositeLibrary) and is_virtual:
             return fail("聚合视图不支持直接上传，请先在左侧切换到具体书库再上传。", 400)
+        target_lib = lib.sources[0][2] if isinstance(lib, CompositeLibrary) else lib
         try:
             reader = await request.multipart()
             part = await reader.next()
@@ -638,8 +772,11 @@ def create_app(config: Config | None = None) -> web.Application:
             filename = part.filename.replace("\\", "/").split("/")[-1].strip()
             if (
                 not filename
-                or filename.startswith(".")
-                or any(ch in filename for ch in ':*?"<>|\x00')
+                or len(filename) > 200
+                or filename.startswith((".", " "))
+                or filename.endswith((".", " "))
+                or any(ch in filename for ch in ':*?"<>|')
+                or any(ord(ch) < 32 for ch in filename)
                 or "." not in filename
             ):
                 return fail("无效的文件名。", 400)
@@ -664,9 +801,9 @@ def create_app(config: Config | None = None) -> web.Application:
             if not data:
                 return fail("不能上传空文件。", 400)
 
-            dest = lib.backend.join(lib.path, filename)
+            dest = target_lib.backend.join(target_lib.path, filename)
             await asyncio.to_thread(
-                lib.backend.write_new_file, dest, data, cfg.max_upload_bytes
+                target_lib.backend.write_new_file, dest, data, cfg.max_upload_bytes
             )
             db.add_audit(
                 request["u"]["name"],
@@ -676,12 +813,15 @@ def create_app(config: Config | None = None) -> web.Application:
             )
             if not lib.busy:
                 lib.busy = True
-                try:
-                    first = await asyncio.to_thread(lib.folder, lib.path)
-                except Exception:
-                    lib.busy = False
+                if isinstance(lib, CompositeLibrary):
+                    lib.task = asyncio.create_task(lib.scan())
                 else:
-                    lib.task = asyncio.create_task(lib.scan(first))
+                    try:
+                        first = await asyncio.to_thread(lib.folder, lib.path)
+                    except Exception:
+                        lib.busy = False
+                    else:
+                        lib.task = asyncio.create_task(lib.scan(first))
             return web.json_response({"ok": True, "filename": filename, "size": total})
         except FileExistsError:
             return fail("同名文件已存在。", 409)
@@ -779,6 +919,7 @@ def create_app(config: Config | None = None) -> web.Application:
     app[SHELVES_KEY] = shelves
     app[DOCUMENTS_KEY] = documents
     app[TRANSLATOR_KEY] = translator
+    app[SYSCONFIG_KEY] = sysconfig
     app.cleanup_ctx.append(reap_sessions)
 
     app.router.add_get("/health", health)
@@ -799,6 +940,8 @@ def create_app(config: Config | None = None) -> web.Application:
             web.get(r"/thumb/{key}/{page:\d+}", shelves.handle_thumb),
             web.get("/translate/config", translator.handle_config),
             web.post("/translate/config", translator.handle_config),
+            web.get("/system/config", sysconfig.handle_config),
+            web.post("/system/config", sysconfig.handle_config),
             web.post(r"/translate/{key}/{page:\d+}", translator.handle_translate),
             web.post(r"/translate/{key}/{page:\d+}/save", translator.handle_save_blocks),
             web.get("/sessions", accounts.handle_sessions),
@@ -809,6 +952,9 @@ def create_app(config: Config | None = None) -> web.Application:
             web.get("/libraries", library_sources.handle_list),
             web.post("/libraries", library_sources.handle_create),
             web.post("/libraries/delete", library_sources.handle_delete),
+            web.post("/libraries/{id}/sources", library_sources.handle_add_source),
+            web.post("/libraries/{id}/sources/delete", library_sources.handle_delete_source),
+            web.post("/libraries/{id}/sources/mkdir", library_sources.handle_mkdir_source),
             web.post("/private-password", accounts.handle_private_password),
             web.post("/private-items", shelves.handle_private_items),
             web.get("/local/browse", handle_local_browse),

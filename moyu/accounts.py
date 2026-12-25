@@ -494,7 +494,7 @@ class AccountService:
                         derive_credentials, new_pw, user["private_salt"]
                     )
                 if hmac.compare_digest(chk_priv, user["private_verifier"]):
-                    return fail("普通密码不能与私密空间密码相同。")
+                    return fail("普通密码不能与独立空间密码相同。")
 
             dek, dek_fernet = await asyncio.to_thread(
                 self._ensure_normal_dek, user, old_pw_key
@@ -620,8 +620,20 @@ class AccountService:
                             "AND pw_scope = 'normal'",
                             (name,),
                         )
+                        self.db.execute(
+                            "UPDATE library_sources SET pw = NULL "
+                            "WHERE library_id IN ("
+                            "SELECT id FROM libraries WHERE owner = ? AND COALESCE(is_private, 0) = 0"
+                            ") AND pw_scope = 'normal'",
+                            (name,),
+                        )
                 elif action == "delete":
                     with self.db.conn:
+                        self.db.execute(
+                            "DELETE FROM library_sources WHERE library_id IN ("
+                            "SELECT id FROM libraries WHERE owner = ?)",
+                            (name,),
+                        )
                         for table, col in (
                             ("history", "owner"),
                             ("shelves", "owner"),
@@ -736,6 +748,13 @@ class AccountService:
                     "WHERE owner = ? AND is_private = 1 AND pw_scope = 'private'",
                     (owner,),
                 )
+                self.db.execute(
+                    "UPDATE library_sources SET pw = NULL "
+                    "WHERE library_id IN ("
+                    "SELECT id FROM libraries WHERE owner = ? AND is_private = 1"
+                    ") AND pw_scope = 'private'",
+                    (owner,),
+                )
             for tok, active in list(self.logins.items()):
                 if (
                     active["name"] == owner
@@ -756,9 +775,9 @@ class AccountService:
 
         new_priv = payload.get("pw")
         if not isinstance(new_priv, str) or not 1 <= len(new_priv) <= 256:
-            return fail("私密空间密码需为 1 至 256 个字符。", 400)
+            return fail("独立空间密码需为 1 至 256 个字符。", 400)
         if new_priv == normal_pw:
-            return fail("私密空间密码不能与普通密码相同。", 400)
+            return fail("独立空间密码不能与普通密码相同。", 400)
 
         dek, _ = await asyncio.to_thread(self._ensure_normal_dek, user, norm_pw_key)
         priv_salt = os.urandom(16)
@@ -803,6 +822,25 @@ class AccountService:
                             "UPDATE libraries SET pw = NULL WHERE id = ?",
                             (r["id"],),
                         )
+                src_rows = self.db.execute(
+                    "SELECT ls.id, ls.pw FROM library_sources ls "
+                    "JOIN libraries l ON ls.library_id = l.id "
+                    "WHERE l.owner = ? AND l.is_private = 1 "
+                    "AND ls.pw_scope = 'private' AND ls.pw IS NOT NULL",
+                    (owner,),
+                ).fetchall()
+                for r in src_rows:
+                    try:
+                        pt = old_priv_key.decrypt(r["pw"])
+                        self.db.execute(
+                            "UPDATE library_sources SET pw = ? WHERE id = ?",
+                            (new_priv_key.encrypt(pt), r["id"]),
+                        )
+                    except InvalidToken:
+                        self.db.execute(
+                            "UPDATE library_sources SET pw = NULL WHERE id = ?",
+                            (r["id"],),
+                        )
             elif user["private_verifier"]:
                 self.db.execute(
                     "UPDATE history SET pw = NULL WHERE owner = ? AND is_private = 1",
@@ -811,6 +849,13 @@ class AccountService:
                 self.db.execute(
                     "UPDATE libraries SET pw = NULL "
                     "WHERE owner = ? AND is_private = 1 AND pw_scope = 'private'",
+                    (owner,),
+                )
+                self.db.execute(
+                    "UPDATE library_sources SET pw = NULL "
+                    "WHERE library_id IN ("
+                    "SELECT id FROM libraries WHERE owner = ? AND is_private = 1"
+                    ") AND pw_scope = 'private'",
                     (owner,),
                 )
             self.db.execute(

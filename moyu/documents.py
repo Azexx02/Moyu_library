@@ -175,7 +175,7 @@ def _extract_html_blocks(
 
 def parse_epub(raw: bytes) -> dict[str, Any]:
     """Parse EPUB archive into ordered text & embedded image chapter blocks."""
-    xml_parser = ET.XMLParser(resolve_entities=False, no_network=True)
+    xml_parser = ET.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
     with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
         total_size = sum(info.file_size for info in zf.infolist())
         if total_size > MAX_EPUB_UNCOMPRESSED:
@@ -185,7 +185,9 @@ def parse_epub(raw: bytes) -> dict[str, Any]:
         rootfiles = container_xml.xpath("//*[local-name()='rootfile']/@full-path")
         if not rootfiles:
             raise ValueError("无效的 EPUB 结构（缺少 rootfile）。")
-        opf_path = str(rootfiles[0])
+        opf_path = _resolve_epub_href("", str(rootfiles[0]))
+        if not opf_path:
+            raise ValueError("无效的 EPUB 结构（rootfile 路径非法）。")
         opf_dir = posixpath.dirname(opf_path)
 
         opf = ET.fromstring(zf.read(opf_path), xml_parser)
@@ -309,7 +311,7 @@ def process_word_xml(raw: bytes, changes: list[str] | None = None) -> list[str] 
         if total_size > MAX_DOCX_UNCOMPRESSED:
             raise ValueError("解压后的文件超过 100 MiB。")
         xml_bytes = archive.read("word/document.xml")
-        parser = ET.XMLParser(resolve_entities=False, no_network=True)
+        parser = ET.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
         root = ET.fromstring(xml_bytes, parser)
         ns = {"w": root.nsmap["w"]}
         groups = [

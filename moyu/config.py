@@ -119,6 +119,7 @@ class Config:
     cert_sans: tuple[str, ...] = ()
     trust_proxy: bool = False
     cookie_secure: bool = False
+    cookie_secure_mode: str = "auto"
     office_socket: str = "/run/moyu-office/convert"
     log_level: str = "INFO"
     max_connections: int = 24
@@ -176,9 +177,13 @@ class Config:
         cert_sans = _parse_list(src.get("MOYU_CERT_SANS"))
 
         trust_proxy = _parse_bool(src.get("MOYU_TRUST_PROXY"), False)
-        cookie_secure = _parse_bool(
-            src.get("MOYU_COOKIE_SECURE"), tls_enabled or trust_proxy
-        )
+        raw_cookie_secure = src.get("MOYU_COOKIE_SECURE", "").strip()
+        if raw_cookie_secure == "":
+            cookie_secure_mode = "auto"
+            cookie_secure = tls_enabled or trust_proxy
+        else:
+            cookie_secure = _parse_bool(raw_cookie_secure, False)
+            cookie_secure_mode = "true" if cookie_secure else "false"
 
         office_socket = (
             src.get("MOYU_OFFICE_SOCKET", "/run/moyu-office/convert").strip()
@@ -204,6 +209,7 @@ class Config:
             cert_sans=cert_sans,
             trust_proxy=trust_proxy,
             cookie_secure=cookie_secure,
+            cookie_secure_mode=cookie_secure_mode,
             office_socket=office_socket,
             log_level=log_level,
             max_connections=_parse_int(src.get("MOYU_MAX_CONNECTIONS"), 24),

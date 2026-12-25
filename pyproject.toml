@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "moyu-web"
-version = "1.0.1"
+version = "1.1.0"
 description = "墨屿私人书房 — 局域网 NAS 漫画与文档阅读器"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -9,7 +9,7 @@ let timer = null;
 let epoch = 0;
 let progress = {};
 let me = null;
-let filter = 0;
+let filter = -1;
 let activeProto = "smb";
 let shelves = [];
 let catalog = {};
@@ -29,9 +29,16 @@ let autoTranslate = false;
 let transStatusTimer = null;
 const translatingKeys = new Set();
 let privateItems = new Set();
+let privateProgressKeys = new Set();
+let sharedItems = new Set();
 let itemSources = {};
+let sourceErrors = [];
 let activeSettingsTab = "";
+let comicView = store.comicView === "list" ? "list" : "grid";
+let statusFilter = "all";
+let spaceScope = "all";
 let progressTimers = new Map();
+const progressPending = new Map();
 let batchMode = false;
 let selectedKeys = new Set();
 let currentBookmarks = [];
@@ -39,28 +46,26 @@ let webtoonObserver = null;
 let epubChapter = 0;
 let autoTurnTimer = null;
 let mdRendered = true;
+let manualOpen = false;
 
 const FAV_SHELF = "__fav__";
 const opts = JSON.parse(store.opts || "{}");
-const sectionLabels = ["漫画", "PDF", "Word", "TXT / MD", "EPUB"];
+const sectionLabels = ["漫画", "PDF", "Word", "文本", "EPUB"];
 const protoLabels = {
   smb: {
-    kicker: "NAS  /  SMB",
-    hint: "连接 SMB 共享目录，阅读漫画（含 ZIP/CBZ）和文档。",
+    hint: "输入局域网 SMB 共享路径与访问凭据。",
     pathLabel: "共享路径",
     placeholder: "\\\\192.168.1.100\\共享目录\\漫画",
     userPlaceholder: "输入 SMB 账号",
   },
   local: {
-    kicker: "DISK  /  LOCAL",
-    hint: "直接读取服务器或 Docker 挂载的本地目录，免填账号密码。",
+    hint: "选择已授权的服务器或容器挂载目录。",
     pathLabel: "本地目录路径",
-    placeholder: "/library/admin",
+    placeholder: "/library/admin/default",
     userPlaceholder: "",
   },
   webdav: {
-    kicker: "NET  /  WEBDAV",
-    hint: "连接 NAS / Alist / Nextcloud 等 WebDAV 服务。",
+    hint: "输入 NAS / Alist / Nextcloud 的 WebDAV 地址。",
     pathLabel: "WebDAV 地址",
     placeholder: "https://192.168.1.100:5006/comics",
     userPlaceholder: "账号（匿名可留空）",
@@ -127,7 +132,6 @@ function detectProtoFromPath(raw) {
 function setProtocol(proto, clearFields = false) {
   activeProto = protoLabels[proto] ? proto : "smb";
   const info = protoLabels[activeProto];
-  $("protoKicker").textContent = info.kicker;
   $("protoHint").textContent = info.hint;
   $("pathLabel").firstChild.data = info.pathLabel;
   $("path").placeholder = info.placeholder;
@@ -142,7 +146,7 @@ function setProtocol(proto, clearFields = false) {
   if (isLocal && !me?.local_roots?.length) {
     $("protoHint").textContent = "当前账号未分配本地目录权限，请联系管理员在「管理 → 目录权限」中分配，或切换 SMB / WebDAV。";
   }
-  $("localRoots").hidden = !isLocal || !me?.local_roots?.length;
+  $("localRoots").hidden = !isLocal || (me?.local_roots?.length || 0) <= 1;
   $("localTools").hidden = !isLocal || !me?.local_roots?.length;
   $("mkdirLocalBtn").hidden = !(isLocal && me?.editor && me?.local_roots?.length);
   if (!isLocal) $("localBrowser").hidden = true;
@@ -162,6 +166,7 @@ function setProtocol(proto, clearFields = false) {
     $("pw").placeholder = isSMB ? "输入账号密码" : "留空则匿名或使用已存密码";
     $("savepw").checked = false;
   }
+  syncSavedForProto();
 }
 
 for (const btn of $("protoTabs").querySelectorAll("button")) {
@@ -183,7 +188,7 @@ function renderLocalRootChips() {
     };
     box.append(chip);
   }
-  box.hidden = activeProto !== "local" || !rootItems.length;
+  box.hidden = activeProto !== "local" || rootItems.length <= 1;
   $("localTools").hidden = activeProto !== "local" || !rootItems.length;
   $("mkdirLocalBtn").hidden = !(activeProto === "local" && me?.editor && rootItems.length);
 }
@@ -250,6 +255,7 @@ $("eye").onclick = () => {
 };
 
 function offline() {
+  flushProgress(false);
   clearTimeout(timer);
   closeDetail();
   resetLibrary();
@@ -260,7 +266,11 @@ function offline() {
   selectedKeys.clear();
   pageTranslations.clear();
   privateItems.clear();
+  privateProgressKeys.clear();
+  sharedItems.clear();
   itemSources = {};
+  sourceErrors = [];
+  renderSourceFaultBanner();
   autoTranslate = false;
   translatingKeys.clear();
   setTransStatus("");
@@ -272,25 +282,16 @@ function offline() {
   }
   $("spaceBanner").hidden = !me?.private_mode;
   $("whoSpaceBadge").hidden = !me?.private_mode;
+  spaceScope = "all";
+  manualOpen = false;
+  syncSpaceSwitch();
   renderQuickLibraries();
   $("grid").replaceChildren();
   $("pages").replaceChildren();
   $("welcome").hidden = false;
-  $("library").hidden = $("disconnect").hidden = $("reader").hidden = true;
-  $("state").className = "";
-  $("state").textContent = "未连接";
+  $("library").hidden = $("reader").hidden = true;
   document.body.style.overflow = "";
 }
-
-$("disconnect").onclick = async () => {
-  try {
-    me = await request("/logout", {});
-    offline();
-    connections();
-  } catch (e) {
-    alert(e.message);
-  }
-};
 
 $("login").onsubmit = async (e) => {
   e.preventDefault();
@@ -301,6 +302,8 @@ $("login").onsubmit = async (e) => {
   const user = activeProto === "local" ? "" : $("user").value.trim();
   const pw = activeProto === "local" ? "" : $("pw").value;
   try {
+    const saveLib = $("saveLib").checked;
+    const saveScope = saveLib ? $("saveLibScope").value : "personal";
     me = await request("/connect", {
       protocol: activeProto,
       path,
@@ -308,15 +311,21 @@ $("login").onsubmit = async (e) => {
       pw,
       history: $("remember").checked,
       save: activeProto !== "local" && $("savepw").checked,
-      save_library: $("saveLib").checked,
+      save_library: saveLib,
       library_name: $("saveLibName").value.trim(),
-      private: !!(me?.private_mode && $("connectPrivate").checked),
+      is_public: saveLib && saveScope === "public",
+      private: saveLib
+        ? !!(me?.private_mode && saveScope === "personal" && $("saveLibPrivate").checked)
+        : !!me?.private_mode,
     });
     $("pw").value = "";
     $("saveLib").checked = false;
     $("saveLibName").value = "";
     $("saveLibName").hidden = true;
-    $("connectPrivate").checked = false;
+    $("saveLibScope").value = "personal";
+    $("saveLibScope").hidden = true;
+    $("saveLibPrivate").checked = false;
+    $("saveLibPrivateWrap").hidden = true;
     progress = me.lib_private ? {} : JSON.parse(store["progress:" + me.name] || "{}");
     syncPrivateControls();
     renderQuickLibraries();
@@ -327,9 +336,40 @@ $("login").onsubmit = async (e) => {
     $("msg").textContent = err.message;
   } finally {
     $("submit").disabled = false;
-    $("submit").firstChild.data = "连接并打开书架 ";
+    $("submit").firstChild.data = "进入此书库 ";
   }
 };
+
+function isPrivateProgressKey(k) {
+  return !!(me?.lib_private || privateItems.has(k) || privateProgressKeys.has(k));
+}
+
+function persistSafeProgress() {
+  if (!me || me.lib_private) return;
+  const safeCopy = {};
+  for (const [k, v] of Object.entries(progress)) {
+    if (!isPrivateProgressKey(k)) safeCopy[k] = v;
+  }
+  store["progress:" + me.name] = JSON.stringify(safeCopy);
+}
+
+function flushProgress(useKeepalive = false) {
+  for (const [itemKey, timerId] of progressTimers.entries()) {
+    clearTimeout(timerId);
+    const pending = progressPending.get(itemKey);
+    progressPending.delete(itemKey);
+    if (!pending) continue;
+    fetch("/progress", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Moyu": "1" },
+      body: JSON.stringify({ key: itemKey, page: pending.page, time: pending.time }),
+      keepalive: useKeepalive,
+    }).catch(() => {});
+  }
+  progressTimers.clear();
+}
+
+window.addEventListener("pagehide", () => flushProgress(true));
 
 function mergeServerProgress(serverProgress) {
   if (!serverProgress) return;
@@ -338,56 +378,49 @@ function mergeServerProgress(serverProgress) {
       progress[k] = v;
     }
   }
-  if (me && !me.lib_private) {
-    const safeCopy = {};
-    for (const [k, v] of Object.entries(progress)) {
-      if (!privateItems.has(k)) safeCopy[k] = v;
-    }
-    store["progress:" + me.name] = JSON.stringify(safeCopy);
-  }
+  persistSafeProgress();
 }
 
 function saveProgress(itemKey, pageNum) {
   const stamp = Date.now();
   progress[itemKey] = { page: pageNum, time: stamp };
-  if (me && !me.lib_private && !privateItems.has(itemKey)) {
-    const safeCopy = {};
-    for (const [k, v] of Object.entries(progress)) {
-      if (!privateItems.has(k)) safeCopy[k] = v;
-    }
-    store["progress:" + me.name] = JSON.stringify(safeCopy);
+  if (isPrivateProgressKey(itemKey)) {
+    privateProgressKeys.add(itemKey);
+  } else {
+    persistSafeProgress();
   }
   const existing = progressTimers.get(itemKey);
   if (existing) clearTimeout(existing);
+  progressPending.set(itemKey, { page: pageNum, time: stamp });
   const id = setTimeout(() => {
     progressTimers.delete(itemKey);
-    request("/progress", { key: itemKey, page: pageNum, time: stamp }).catch(() => {});
+    const pending = progressPending.get(itemKey);
+    progressPending.delete(itemKey);
+    if (!pending) return;
+    request("/progress", { key: itemKey, page: pending.page, time: pending.time }).catch(() => {});
   }, 600);
   progressTimers.set(itemKey, id);
 }
 
-function updateHeaderState() {
-  if (!me) {
-    $("state").className = "";
-    $("state").textContent = "未登录";
-    return;
-  }
-  if (!me.connected) {
-    $("state").className = "";
-    $("state").textContent = me.private_mode ? "独立空间 · 未连接" : "未连接";
-    return;
-  }
-  const activeLib = (me.libraries || []).find(
+function getActiveLibraryLabel() {
+  if (!me) return "未登录";
+  if (me.library_id === "virtual:all") return "全部书库";
+  let activeLib = (me.libraries || []).find(
     (x) => me.library_id != null && String(x.id) === String(me.library_id)
   );
-  const libLabel =
-    me.library_id === "virtual:all"
-      ? "全部书库"
-      : me.library_id === "virtual:private"
-      ? "仅独立空间"
-      : activeLib?.name || folder || "已连接";
-  $("state").className = "on";
-  $("state").textContent = me.private_mode && me.lib_private ? `独立空间 · ${libLabel}` : libLabel;
+  if (!activeLib && folder) {
+    activeLib = (me.libraries || []).find(
+      (x) =>
+        x.exists !== false &&
+        x.path &&
+        (x.path.endsWith("/" + folder) || x.path.endsWith("\\" + folder))
+    );
+  }
+  return activeLib?.name || folder || "已连接";
+}
+
+function updateHeaderState() {
+  $("headSpaceBadge").hidden = !me?.private_mode;
 }
 
 async function poll(id) {
@@ -397,21 +430,27 @@ async function poll(id) {
   if (me) {
     me.connected = true;
     me.lib_private = !!j.lib_private;
+    me.lib_shared = !!j.lib_shared;
     me.library_id = j.library_id ?? me.library_id;
   }
   privateItems = new Set(me?.private_mode ? j.private_items || [] : []);
   $("welcome").hidden = true;
-  $("library").hidden = $("disconnect").hidden = false;
+  $("library").hidden = false;
   if (!items.length) {
     catalog = {};
     parsedMeta = {};
     itemSources = {};
+    sharedItems = new Set();
+    privateProgressKeys = new Set(me?.private_mode ? j.private_progress || [] : []);
     progress = j.lib_private ? {} : JSON.parse(store["progress:" + me.name] || "{}");
   }
+  for (const sk of j.shared_items || []) sharedItems.add(sk);
   shelves = j.shelves || [];
   Object.assign(catalog, j.meta || {});
   Object.assign(parsedMeta, j.parsed || {});
   Object.assign(itemSources, j.item_sources || {});
+  sourceErrors = Array.isArray(j.source_errors) ? j.source_errors : [];
+  renderSourceFaultBanner();
   if (j.progress) mergeServerProgress(j.progress);
   for (const b of j.items) items.push(b);
   folder = j.folder;
@@ -443,10 +482,22 @@ $("refresh").onclick = async () => {
 };
 
 function info(b) {
+  const meta = catalog[b[0]] || {};
+  if (b[3]) {
+    return {
+      title: meta.title || b[1],
+      author: meta.author || "",
+      lang: meta.lang || "",
+      intro: meta.intro || "",
+      tags: meta.tags || [],
+      shelf: meta.shelf || "",
+      favorite: !!meta.favorite,
+      parsed: {},
+    };
+  }
   const raw = b[1].replace(/\.(?:zip|cbz)$/i, "").replace(/^\d{4,}\s*-\s*/, "");
   const found = raw.match(/^(?:\([^)]*\)\s*)?[\[【]([^\]】]+)[\]】]\s*(.+)$/);
   const parsed = parsedMeta[b[0]] || {};
-  const meta = catalog[b[0]] || {};
   return {
     title: meta.title || parsed.title || found?.[2] || raw,
     author: meta.author || parsed.author || found?.[1] || "",
@@ -473,13 +524,36 @@ function badgeList(box, m, itemKey = "") {
 }
 
 async function toggleItemsPrivate(keys, makePrivate) {
-  if (!me?.private_mode) return false;
+  if (!makePrivate && !me?.private_mode) return false;
   const list = [...new Set(keys)].filter(Boolean);
   if (!list.length) return false;
   try {
     const res = await request("/private-items", { keys: list, private: !!makePrivate });
-    privateItems = new Set(res.private_items || []);
-    if (makePrivate && !me.lib_private) {
+    if (me?.private_mode) {
+      privateItems = new Set(res.private_items || []);
+      for (const k of list) {
+        if (makePrivate) privateProgressKeys.add(k);
+        else privateProgressKeys.delete(k);
+      }
+    } else if (makePrivate) {
+      const movedSet = new Set(list);
+      items = items.filter((b) => !movedSet.has(b[0]));
+      for (const k of list) {
+        selectedKeys.delete(k);
+        privateProgressKeys.add(k);
+      }
+      const safeCopy = JSON.parse(store["progress:" + me.name] || "{}");
+      for (const k of list) delete safeCopy[k];
+      store["progress:" + me.name] = JSON.stringify(safeCopy);
+      if (detail && movedSet.has(detail[0])) closeDetail();
+      if (entry && movedSet.has(entry[0])) {
+        entry = null;
+        if (popup.open) popup.close();
+      }
+      $("count").textContent = `已将 ${list.length} 项移入独立空间（普通登录已隐藏）`;
+      $("count").hidden = false;
+    }
+    if (makePrivate && me?.private_mode && !me.lib_private) {
       const safeCopy = JSON.parse(store["progress:" + me.name] || "{}");
       for (const k of list) delete safeCopy[k];
       store["progress:" + me.name] = JSON.stringify(safeCopy);
@@ -494,9 +568,14 @@ async function toggleItemsPrivate(keys, makePrivate) {
   }
 }
 
+function isSharedItem(key) {
+  return !!(me?.lib_shared || sharedItems.has(key));
+}
+
 function resetLibrary() {
   activeShelf = null;
-  filter = 0;
+  filter = -1;
+  statusFilter = "all";
   limit = 60;
   batchMode = false;
   selectedKeys.clear();
@@ -506,12 +585,39 @@ function resetLibrary() {
   catalog = {};
   parsedMeta = {};
   itemSources = {};
+  sharedItems.clear();
+  sourceErrors = [];
   shelves = [];
+  renderSourceFaultBanner();
 }
 
-function selectSection(i, shelf = null) {
+function renderSourceFaultBanner() {
+  const banner = $("sourceFaultBanner");
+  if (!banner) return;
+  if (!sourceErrors.length) {
+    banner.hidden = true;
+    banner.replaceChildren();
+    return;
+  }
+  banner.hidden = false;
+  const copy = make("div", "faultBannerCopy");
+  copy.append(
+    make("strong", "", `${sourceErrors.length} 个存储源读取异常（其余正常源可继续阅读）`)
+  );
+  for (const err of sourceErrors.slice(0, 4)) {
+    const label = `${formatProtoLabel(err.protocol)} · ${err.path} — ${err.error || "连接失败"}`;
+    copy.append(make("small", "", label));
+  }
+  const btn = make("button", "", "去排查");
+  btn.type = "button";
+  btn.onclick = () => openSettingsModal("libs");
+  banner.replaceChildren(copy, btn);
+}
+
+function selectSection(i, shelf = activeShelf) {
   filter = i;
   activeShelf = shelf;
+  statusFilter = "all";
   limit = 60;
   batchMode = false;
   selectedKeys.clear();
@@ -522,8 +628,8 @@ function selectSection(i, shelf = null) {
 }
 
 const navBtns = Array.from($("sections").children);
-navBtns.forEach((b, i) => {
-  b.onclick = () => selectSection(i);
+navBtns.forEach((b) => {
+  b.onclick = () => selectSection(Number(b.dataset.section), activeShelf);
 });
 
 async function toggleFavorite(key, e) {
@@ -532,6 +638,7 @@ async function toggleFavorite(key, e) {
     const res = await request("/shelves", { action: "favorite", key });
     Object.assign(catalog, res.meta || {});
     if (detail && detail[0] === key) paintDetail();
+    if (entry && entry[0] === key) updateDocOrgControls();
     draw();
   } catch (err) {
     alert(err.message);
@@ -546,12 +653,16 @@ $("batchToggle").onclick = () => {
 };
 
 function updateBatchBar() {
-  $("batchToggle").hidden = !!filter;
+  const canMoveIn = !me?.lib_private && !me?.lib_shared;
+  const canMoveOut = !!(me?.private_mode && !me?.lib_private && !me?.lib_shared);
+  $("batchToggle").hidden = false;
   $("batchToggle").textContent = batchMode ? "完成整理" : "批量整理";
-  $("batchBar").hidden = !batchMode || !!filter;
-  $("batchCount").textContent = `已选 ${selectedKeys.size} 本`;
-  $("batchPrivate").hidden = !me?.private_mode;
-  $("batchUnprivate").hidden = !me?.private_mode;
+  $("batchBar").hidden = !batchMode;
+  $("batchCount").textContent = `已选 ${selectedKeys.size} 项`;
+  $("batchTags").hidden = filter > 0;
+  $("batchAutoMeta").hidden = filter > 0;
+  $("batchPrivate").hidden = !canMoveIn;
+  $("batchUnprivate").hidden = !canMoveOut;
 }
 
 let lastVisibleComicKeys = [];
@@ -565,8 +676,14 @@ $("batchClear").onclick = () => {
 };
 
 async function runBatch(op, extra = {}) {
-  const keys = [...selectedKeys];
-  if (!keys.length) return alert("请先勾选至少一本漫画。");
+  let keys = [...selectedKeys];
+  if (op === "add_tags" || op === "auto_meta") {
+    const comicSet = new Set(items.filter((b) => !b[3]).map((b) => b[0]));
+    keys = keys.filter((k) => comicSet.has(k));
+    if (!keys.length) return alert("请先勾选至少一本漫画。");
+  } else if (!keys.length) {
+    return alert("请先勾选至少一项内容。");
+  }
   try {
     const res = await request("/shelves", { action: "batch", op, keys, ...extra });
     shelves = res.shelves || shelves;
@@ -598,16 +715,46 @@ $("batchAutoMeta").onclick = () => {
     runBatch("auto_meta", { overwrite: false });
   }
 };
-$("batchPrivate").onclick = () => toggleItemsPrivate([...selectedKeys], true);
+$("batchPrivate").onclick = () => {
+  const movable = [...selectedKeys].filter((k) => !isSharedItem(k));
+  if (!movable.length) {
+    return alert("共享书库中的内容不能移入独立空间，请勾选个人书库中的作品。");
+  }
+  toggleItemsPrivate(movable, true);
+};
 $("batchUnprivate").onclick = () => toggleItemsPrivate([...selectedKeys], false);
 
+function updateViewToggle() {
+  $("viewToggle").hidden = false;
+  $("viewGridBtn").classList.toggle("selected", comicView === "grid");
+  $("viewListBtn").classList.toggle("selected", comicView === "list");
+}
+
+$("viewGridBtn").onclick = () => {
+  comicView = "grid";
+  store.comicView = "grid";
+  draw();
+};
+$("viewListBtn").onclick = () => {
+  comicView = "list";
+  store.comicView = "list";
+  draw();
+};
+
 function draw() {
-  $("shelfArea").hidden = !!filter;
+  $("shelfArea").hidden = false;
   updateBatchBar();
+  updateViewToggle();
 
   const counts = [0, 0, 0, 0, 0];
   const perShelf = new Map();
+  let totalInSpace = 0;
   let favCount = 0;
+  let allScopeCount = 0;
+  let unreadCount = 0;
+  let readingCount = 0;
+  let doneCount = 0;
+  let favStatusCount = 0;
   const tags = new Set();
   const langs = new Set();
   const list = [];
@@ -626,43 +773,104 @@ function draw() {
     activeShelf = null;
   }
 
+  const isPrivItem = (b) =>
+    !!(me?.private_mode && (me.lib_private || privateItems.has(b[0])));
+
   for (const b of items) {
+    if (me?.private_mode && spaceScope === "private" && !isPrivItem(b)) continue;
     const i = kind(b);
-    counts[i]++;
-    const m = i ? null : info(b);
-    if (m) {
-      perShelf.set(m.shelf, 1 + (perShelf.get(m.shelf) || 0));
-      if (m.favorite) favCount++;
-    }
-    if (i !== filter) continue;
+    const m = info(b);
+    totalInSpace++;
+    perShelf.set(m.shelf, 1 + (perShelf.get(m.shelf) || 0));
+    if (m.favorite) favCount++;
+
     if (activeShelf === FAV_SHELF) {
-      if (!m?.favorite) continue;
-    } else if (activeShelf !== null && m?.shelf !== activeShelf) {
+      if (!m.favorite) continue;
+    } else if (activeShelf !== null && m.shelf !== activeShelf) {
       continue;
     }
-    if (m) {
+    counts[i]++;
+
+    if (filter >= 0 && i !== filter) continue;
+
+    if (filter <= 0) {
+      allScopeCount++;
+      const p = progress[b[0]]?.page || 0;
+      if (!i) {
+        if (p >= b[2]) doneCount++;
+        else if (p > 0) readingCount++;
+        else unreadCount++;
+      } else {
+        if (p > 0) readingCount++;
+        else unreadCount++;
+      }
+      if (m.favorite) favStatusCount++;
+    }
+    if (!i) {
       for (const t of m.tags) tags.add(t);
       if (m.lang) langs.add(m.lang);
     }
-    const haystack = [b[1], b[4], m?.title, m?.author, m?.lang, m?.intro, ...(m?.tags || [])]
+    const haystack = [b[1], b[4], m.title, m.author, m.lang, m.intro, ...m.tags]
       .join(" ")
       .toLowerCase();
     if (!q || haystack.includes(q)) list.push(b);
   }
 
-  navBtns.forEach((el, i) => {
-    el.classList.toggle("selected", filter === i && activeShelf === null);
+  // Clickable reading-status filter pills
+  const heroStats = $("heroStats");
+  if (filter > 0) {
+    heroStats.hidden = true;
+    heroStats.replaceChildren();
+  } else {
+    heroStats.hidden = false;
+    const pills = [
+      ["all", "全部", allScopeCount],
+      ["unread", "未读", unreadCount],
+      ["reading", "在读", readingCount],
+      ["done", "已读完", doneCount],
+    ];
+    if (activeShelf !== FAV_SHELF) {
+      pills.push(["fav", "★ 收藏", favStatusCount]);
+    }
+    heroStats.replaceChildren(
+      ...pills.map(([key, label, num]) => {
+        const btn = make(
+          "button",
+          "statChip" + (statusFilter === key ? " selected" : "")
+        );
+        btn.type = "button";
+        btn.setAttribute("aria-pressed", String(statusFilter === key));
+        btn.append(document.createTextNode(label + " "), make("strong", "", String(num)));
+        btn.onclick = () => {
+          statusFilter = statusFilter === key && key !== "all" ? "all" : key;
+          limit = 60;
+          draw();
+        };
+        return btn;
+      })
+    );
+  }
+
+  const visibleTotal = counts.reduce((a, b) => a + b, 0);
+  navBtns.forEach((el) => {
+    const secId = Number(el.dataset.section);
+    el.classList.toggle("selected", filter === secId);
     el.replaceChildren(
-      document.createTextNode(sectionLabels[i]),
-      make("span", "number", counts[i])
+      document.createTextNode(secId === -1 ? "全部" : sectionLabels[secId]),
+      make("span", "number", secId === -1 ? visibleTotal : counts[secId])
     );
   });
 
   const rail = $("shelfList");
   rail.replaceChildren();
+  const allBtn = make("button", activeShelf === null ? "selected" : "");
+  allBtn.append(make("span", "shelfLabel", "全部内容"), make("span", "number", totalInSpace));
+  allBtn.onclick = () => selectSection(filter, null);
+  rail.append(allBtn);
+
   const favBtn = make("button", activeShelf === FAV_SHELF ? "selected" : "");
   favBtn.append(make("span", "shelfLabel", "★ 已收藏"), make("span", "number", favCount));
-  favBtn.onclick = () => selectSection(0, FAV_SHELF);
+  favBtn.onclick = () => selectSection(filter, FAV_SHELF);
   rail.append(favBtn);
 
   for (const n of ["", ...shelves]) {
@@ -671,7 +879,7 @@ function draw() {
       make("span", "shelfLabel", n || "未归架"),
       make("span", "number", perShelf.get(n) || 0)
     );
-    btn.onclick = () => selectSection(0, n);
+    btn.onclick = () => selectSection(filter, n);
     rail.append(btn);
   }
 
@@ -679,7 +887,7 @@ function draw() {
   $("uploadBtn").hidden = !me?.editor || !!me?.library_id?.startsWith("virtual:");
   $("sectionName").textContent =
     activeShelf === null
-      ? sectionLabels[filter]
+      ? getActiveLibraryLabel()
       : activeShelf === FAV_SHELF
       ? "已收藏"
       : activeShelf || "未归架";
@@ -687,23 +895,36 @@ function draw() {
   // Continue reading strip (top 6 recently read comics)
   const contBar = $("continueBar");
   const contList = $("continueList");
-  if (!filter && !activeShelf && !q && !batchMode) {
+  if (filter <= 0 && !activeShelf && !q && !batchMode) {
     const recent = items
-      .filter((b) => !b[3] && progress[b[0]]?.page)
+      .filter(
+        (b) =>
+          !b[3] &&
+          progress[b[0]]?.page &&
+          (!me?.private_mode || spaceScope !== "private" || isPrivItem(b))
+      )
       .sort((a, b) => (progress[b[0]]?.time || 0) - (progress[a[0]]?.time || 0))
       .slice(0, 6);
     contList.replaceChildren();
     for (const rb of recent) {
       const rm = info(rb);
+      const posNum = progress[rb[0]].page;
+      const pct = Math.max(2, Math.min(100, Math.round((posNum / Math.max(1, rb[2])) * 100)));
       const btn = make("button");
+      const wrap = make("div", "contCover");
       const rimg = new Image();
       rimg.loading = "lazy";
       rimg.src = "/image/" + rb[0] + "/0";
       rimg.alt = rm.title;
+      const track = make("div", "progressTrack");
+      const fill = make("div", "progressFill" + (posNum >= rb[2] ? " done" : ""));
+      fill.style.width = pct + "%";
+      track.append(fill);
+      wrap.append(rimg, track);
       btn.append(
-        rimg,
+        wrap,
         make("span", "", rm.title),
-        make("small", "", `第 ${progress[rb[0]].page} / ${rb[2]} 页`)
+        make("small", "", `第 ${posNum} / ${rb[2]} 页`)
       );
       btn.onclick = () => openBook(rb);
       contList.append(btn);
@@ -712,84 +933,266 @@ function draw() {
   } else {
     contBar.hidden = true;
   }
-  $("search").placeholder = filter ? "搜索文件名或路径" : "搜索标题、作者、语言、编号或标签";
-  $("sort").options[2].hidden = !!filter;
-  if (filter && $("sort").selectedIndex === 2) $("sort").selectedIndex = 0;
+  $("search").placeholder = filter > 0 ? "搜索文件名或路径" : "搜索标题、作者、语言、文件名或标签";
+  const sortSel = $("sort");
+  const prevSort = sortSel.value;
+  const sortChoices = filter > 0 ? ["按名称", "最近阅读"] : ["按名称", "最近阅读", "按页数"];
+  if (sortSel.options.length !== sortChoices.length) {
+    sortSel.replaceChildren(...sortChoices.map((s) => new Option(s, s)));
+    sortSel.value = sortChoices.includes(prevSort) ? prevSort : "按名称";
+  }
 
   const langSel = $("langFilter");
   const prevLang = langSel.value;
-  langSel.hidden = !!filter;
+  langSel.hidden = filter > 0;
   langSel.replaceChildren(new Option("全部语言", ""));
   for (const l of [...langs].sort()) langSel.add(new Option(l, l));
   if (langs.has(prevLang)) langSel.value = prevLang;
 
   const sel = $("tagFilter");
   const prevTag = sel.value;
-  sel.hidden = !!filter;
+  sel.hidden = filter > 0;
   sel.replaceChildren(new Option("筛选标签", ""));
   for (const t of [...tags].sort()) sel.add(new Option("# " + t, t));
   if (tags.has(prevTag)) sel.value = prevTag;
 
-  let result = sel.value ? list.filter((b) => info(b).tags.includes(sel.value)) : list;
-  if (!filter && langSel.value) {
-    result = result.filter((b) => info(b).lang === langSel.value);
+  let result = sel.value
+    ? list.filter((b) => !b[3] && info(b).tags.includes(sel.value))
+    : list;
+  if (filter <= 0 && langSel.value) {
+    result = result.filter((b) => !b[3] && info(b).lang === langSel.value);
+  }
+  if (filter <= 0 && statusFilter !== "all") {
+    result = result.filter((b) => {
+      const p = progress[b[0]]?.page || 0;
+      if (statusFilter === "unread") return !p;
+      if (statusFilter === "reading") return b[3] ? p > 0 : p > 0 && p < b[2];
+      if (statusFilter === "done") return !b[3] && p >= b[2];
+      if (statusFilter === "fav") return info(b).favorite;
+      return true;
+    });
   }
 
   if ($("sort").selectedIndex === 1) {
     result.sort((a, b) => (progress[b[0]]?.time || 0) - (progress[a[0]]?.time || 0));
   } else if ($("sort").selectedIndex === 2) {
-    result.sort((a, b) => b[2] - a[2]);
+    result.sort((a, b) => (b[2] || 0) - (a[2] || 0));
   } else {
     result.sort((a, b) => a[1].localeCompare(b[1], "zh-CN", { numeric: true }));
   }
 
-  $("quantity").textContent = result.length + (filter ? " 份" : " 本");
-  $("count").textContent = [
-    currentProtocol.toUpperCase(),
-    folder,
-    scanning
-      ? "扫描中…"
-      : filter === 1 || filter === 4
-      ? "仅查看"
-      : filter
-      ? "点击打开文档"
-      : "点击封面阅读，点击文字查看详情",
-    skipped ? "跳过 " + skipped + " 个目录或压缩包" : "",
-  ]
-    .filter(Boolean)
-    .join("　·　");
+  $("quantity").textContent = result.length + (filter === -1 ? " 项" : filter ? " 份" : " 本");
+  const statusParts = [];
+  if (scanning) statusParts.push("正在扫描书库…");
+  if (skipped) statusParts.push(`跳过 ${skipped} 个无法读取的目录或压缩包`);
+  if (q || sel.value || langSel.value || (filter <= 0 && statusFilter !== "all")) {
+    statusParts.push(`已筛选出 ${result.length} 项`);
+  }
+  $("count").textContent = statusParts.join(" · ");
+  $("count").hidden = !statusParts.length;
 
   const grid = $("grid");
   const frag = document.createDocumentFragment();
-  grid.classList.toggle("comicList", !filter);
+  const isPosterGrid = comicView === "grid";
+  grid.classList.toggle("comicList", !isPosterGrid);
+  grid.classList.toggle("comicGrid", isPosterGrid);
   const sliced = result.slice(0, limit);
-  lastVisibleComicKeys = !filter ? sliced.map((b) => b[0]) : [];
+  lastVisibleComicKeys = sliced.map((b) => b[0]);
 
   for (const b of sliced) {
     const [key, name, total] = b;
     const pos = progress[key]?.page;
-    if (filter) {
-      const card = make("button");
-      card.dataset.key = key;
-      card.title = b[4];
-      const subText = filter === 1 ? "仅查看" : filter === 4 ? "电子书" : pos ? "最近查看" : "文档";
-      card.append(
-        make("div", "cover " + b[3], b[3].toUpperCase()),
-        make("b", "", name),
-        make("small", "", subText)
+    const isDoc = !!b[3];
+    if (isDoc) {
+      const dm = info(b);
+      const docTypeMap = {
+        pdf: "PDF 文档",
+        epub: "EPUB 电子书",
+        md: "Markdown 文档",
+        txt: "纯文本",
+        doc: "Word 文档",
+        docx: "Word 文档",
+      };
+      const typeLabel = docTypeMap[b[3]] || "文档";
+      const subText = b[3] === "pdf" ? "仅查看" : b[3] === "epub" ? (pos ? `第 ${pos} 章` : "电子书") : pos ? "最近查看" : "文档";
+      const extLabel = b[3].toUpperCase();
+      if (isPosterGrid) {
+        const card = make("article", "comicCard docCard");
+        card.dataset.key = key;
+        const coverWrap = make("div", "cardCoverWrap");
+        const coverBtn = make("button", "jacket");
+        coverBtn.title = "打开文档";
+        coverBtn.append(make("div", "cover " + b[3], extLabel));
+        coverBtn.onclick = () => (batchMode ? card.querySelector(".batchCheck")?.click() : openDoc(b));
+        coverWrap.append(coverBtn);
+        const overlayTop = make("div", "cardOverlayTop");
+        const overlayBadges = make("div", "cardOverlayBadges");
+        if (batchMode) {
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.className = "batchCheck";
+          cb.checked = selectedKeys.has(key);
+          cb.onchange = () => {
+            if (cb.checked) selectedKeys.add(key);
+            else selectedKeys.delete(key);
+            updateBatchBar();
+          };
+          overlayBadges.append(cb);
+        }
+        if (me?.private_mode && privateItems.has(key)) {
+          overlayBadges.append(make("span", "privPill", "独立"));
+        }
+        if (me?.library_id?.startsWith("virtual:") && itemSources[key]) {
+          overlayBadges.append(make("span", "", itemSources[key]));
+        }
+        const favBtn = make("button", "cardFav" + (dm.favorite ? " isFav" : ""), dm.favorite ? "★" : "☆");
+        favBtn.type = "button";
+        favBtn.title = dm.favorite ? "取消收藏" : "收藏";
+        favBtn.onclick = (e) => toggleFavorite(key, e);
+        overlayTop.append(overlayBadges, favBtn);
+        coverWrap.append(overlayTop, make("span", "cardPagePill", extLabel));
+        const body = make("button", "cardBody");
+        body.onclick = () => (batchMode ? card.querySelector(".batchCheck")?.click() : openDoc(b));
+        body.append(
+          make("span", "comicName", dm.title || name),
+          make("span", "authorLine", typeLabel)
+        );
+        if (dm.shelf) {
+          const badges = make("span", "badges");
+          badges.append(make("span", "shelfBadge", dm.shelf));
+          body.append(badges);
+        }
+        const foot = make("span", "cardFoot");
+        foot.append(make("span", pos ? "reading" : "", subText), make("span", "", "打开 ›"));
+        body.append(foot);
+        card.append(coverWrap, body);
+        frag.append(card);
+        continue;
+      }
+      const row = make("article", "comic docRow" + (batchMode ? " selectable" : ""));
+      row.dataset.key = key;
+      if (batchMode) {
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.className = "batchCheck";
+        cb.checked = selectedKeys.has(key);
+        cb.onchange = () => {
+          if (cb.checked) selectedKeys.add(key);
+          else selectedKeys.delete(key);
+          updateBatchBar();
+        };
+        row.append(cb);
+      }
+      const coverBtn = make("button", "jacket");
+      coverBtn.title = "打开文档";
+      coverBtn.append(make("div", "cover " + b[3], extLabel));
+      coverBtn.onclick = () => (batchMode ? row.querySelector(".batchCheck")?.click() : openDoc(b));
+      const desc = make("button", "description");
+      desc.onclick = () => (batchMode ? row.querySelector(".batchCheck")?.click() : openDoc(b));
+      desc.append(
+        make("span", "comicName", dm.title || name),
+        make("span", "authorLine", typeLabel)
       );
+      const badges = make("span", "badges");
       if (me?.private_mode && privateItems.has(key)) {
-        card.append(make("span", "docPrivBadge", "独立空间"));
+        badges.append(make("span", "privItemBadge", "独立空间"));
       }
       if (me?.library_id?.startsWith("virtual:") && itemSources[key]) {
-        card.append(make("span", "docSourceBadge", itemSources[key]));
+        badges.append(make("span", "sourceBadge", itemSources[key]));
       }
-      card.onclick = () => openDoc(b);
-      frag.append(card);
+      if (dm.shelf) badges.append(make("span", "shelfBadge", dm.shelf));
+      if (badges.childElementCount) desc.append(badges);
+      const foot = make("span", "rowEnd");
+      const actions = make("span", "rowActions");
+      const fav = make("span", "favBtn" + (dm.favorite ? " isFav" : ""), dm.favorite ? "★" : "☆");
+      fav.setAttribute("role", "button");
+      fav.title = dm.favorite ? "取消收藏" : "收藏";
+      fav.onclick = (e) => toggleFavorite(key, e);
+      actions.append(fav, make("span", "", "打开文档  ›"));
+      foot.append(make("span", pos ? "reading" : "", subText), actions);
+      desc.append(foot);
+      row.append(coverBtn, desc);
+      frag.append(row);
       continue;
     }
 
     const m = info(b);
+    const pct = pos ? Math.max(2, Math.min(100, Math.round((pos / Math.max(1, total)) * 100))) : 0;
+    const isDone = !!pos && pos >= total;
+
+    if (isPosterGrid) {
+      const card = make("article", "comicCard");
+      card.dataset.key = key;
+      const coverWrap = make("div", "cardCoverWrap");
+      const cover = make("button", "jacket");
+      cover.title = "阅读漫画";
+      cover.setAttribute("aria-label", "阅读 " + m.title);
+      const img = new Image();
+      img.loading = "lazy";
+      img.alt = "封面";
+      img.src = "/image/" + key + "/0";
+      cover.append(img);
+      cover.onclick = () => (batchMode ? card.querySelector(".batchCheck")?.click() : openBook(b));
+      coverWrap.append(cover);
+
+      const overlayTop = make("div", "cardOverlayTop");
+      const overlayBadges = make("div", "cardOverlayBadges");
+      if (batchMode) {
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.className = "batchCheck";
+        cb.checked = selectedKeys.has(key);
+        cb.onchange = () => {
+          if (cb.checked) selectedKeys.add(key);
+          else selectedKeys.delete(key);
+          updateBatchBar();
+        };
+        overlayBadges.append(cb);
+      }
+      if (me?.private_mode && privateItems.has(key)) {
+        overlayBadges.append(make("span", "privPill", "独立"));
+      }
+      if (me?.library_id?.startsWith("virtual:") && itemSources[key]) {
+        overlayBadges.append(make("span", "", itemSources[key]));
+      }
+      const favBtn = make("button", "cardFav" + (m.favorite ? " isFav" : ""), m.favorite ? "★" : "☆");
+      favBtn.type = "button";
+      favBtn.title = m.favorite ? "取消收藏" : "收藏";
+      favBtn.onclick = (e) => toggleFavorite(key, e);
+      overlayTop.append(overlayBadges, favBtn);
+      coverWrap.append(overlayTop, make("span", "cardPagePill", total + " 页"));
+
+      if (pos) {
+        const track = make("div", "progressTrack");
+        const fill = make("div", "progressFill" + (isDone ? " done" : ""));
+        fill.style.width = pct + "%";
+        track.append(fill);
+        coverWrap.append(track);
+      }
+
+      const body = make("button", "cardBody");
+      body.onclick = () => (batchMode ? card.querySelector(".batchCheck")?.click() : showDetail(b));
+      body.append(
+        make("span", "comicName", m.title),
+        make("span", "authorLine", m.author || "作者未标注")
+      );
+      const badges = make("span", "badges");
+      if (m.shelf) badges.append(make("span", "shelfBadge", m.shelf));
+      if (m.lang) badges.append(make("span", "langBadge", m.lang));
+      if (badges.childElementCount) body.append(badges);
+
+      const foot = make("span", "cardFoot");
+      foot.append(
+        make("span", isDone ? "doneText" : pos ? "reading" : "", pos ? (isDone ? "已读完" : `第 ${pos} 页`) : "未读"),
+        make("span", "", "详情 ›")
+      );
+      body.append(foot);
+
+      card.append(coverWrap, body);
+      frag.append(card);
+      continue;
+    }
+
     const card = make("article", "comic" + (batchMode ? " selectable" : ""));
     card.dataset.key = key;
 
@@ -830,12 +1233,20 @@ function draw() {
     actions.append(fav, make("span", "", "查看详情  ›"));
 
     foot.append(
-      make("span", pos ? "reading" : "", pos ? (pos >= total ? "已读完" : "读至第 " + pos + " 页") : "未读"),
+      make("span", pos ? "reading" : "", pos ? (isDone ? "已读完" : "读至第 " + pos + " 页") : "未读"),
       actions
     );
     desc.replaceChildren(make("span", "comicName", m.title), by);
     if (m.intro) desc.append(make("span", "blurb", m.intro));
     if (badges.childElementCount) desc.append(badges);
+    if (pos) {
+      const ltrack = make("span", "listProgressTrack");
+      const lfill = make("span", "progressFill" + (isDone ? " done" : ""));
+      lfill.style.display = "block";
+      lfill.style.width = pct + "%";
+      ltrack.append(lfill);
+      desc.append(ltrack);
+    }
     desc.append(foot);
 
     card.append(cover, desc);
@@ -844,21 +1255,47 @@ function draw() {
 
   grid.replaceChildren(frag);
   if (!result.length) {
-    grid.append(
-      make(
-        "p",
-        "empty",
-        scanning
-          ? "正在读取书库…"
-          : q || sel.value || langSel.value
-          ? "没有匹配的结果"
-          : activeShelf === FAV_SHELF
-          ? "还没有收藏的漫画，点击 ☆ 即可收藏。"
-          : activeShelf
-          ? "书架是空的。在漫画详情中选择「编辑资料与书架」即可放入。"
-          : "此目录没有" + sectionLabels[filter]
-      )
-    );
+    const isPrivEmptySingle =
+      !scanning &&
+      !q &&
+      !sel.value &&
+      !langSel.value &&
+      !activeShelf &&
+      me?.private_mode &&
+      spaceScope === "private" &&
+      me?.library_id !== "virtual:all" &&
+      getDisplayLibraries().some((x) => x.id === "virtual:all");
+    if (isPrivEmptySingle) {
+      const box = make("p", "empty", "当前书库没有移入独立空间的内容");
+      const jumpBtn = make("button", "emptyActionBtn", "查看全部书库的独立内容");
+      jumpBtn.type = "button";
+      jumpBtn.onclick = () => {
+        const allLib = getDisplayLibraries().find((x) => x.id === "virtual:all");
+        if (allLib) switchLibrary(allLib);
+      };
+      box.append(jumpBtn);
+      grid.append(box);
+    } else {
+      grid.append(
+        make(
+          "p",
+          "empty",
+          scanning
+            ? "正在读取书库…"
+            : q || sel.value || langSel.value
+            ? "没有匹配的结果"
+            : activeShelf === FAV_SHELF
+            ? "还没有收藏的内容，点击 ☆ 即可收藏。"
+            : activeShelf
+            ? "书架是空的。可在漫画详情、文档顶部或批量整理中放入书架。"
+            : me?.private_mode && spaceScope === "private"
+            ? "暂无移入独立空间的内容"
+            : filter === -1
+            ? "此书库暂无内容"
+            : "此目录没有" + sectionLabels[filter]
+        )
+      );
+    }
   }
   $("more").hidden = result.length <= limit;
 }
@@ -905,8 +1342,8 @@ function paintDetail() {
   $("favDetailBtn").textContent = m.favorite ? "★ 已收藏" : "☆ 收藏";
   $("favDetailBtn").classList.toggle("isFav", m.favorite);
   const isPriv = privateItems.has(detail[0]);
-  $("privDetailBtn").hidden = !me?.private_mode;
-  $("privDetailBtn").textContent = isPriv ? "移出独立空间" : "归入独立空间";
+  $("privDetailBtn").hidden = !!me?.lib_private || isSharedItem(detail[0]);
+  $("privDetailBtn").textContent = isPriv ? "移回普通空间" : "移入独立空间";
   $("privDetailBtn").classList.toggle("isFav", isPriv);
   badgeList($("detailTags"), m, detail[0]);
 }
@@ -987,7 +1424,7 @@ async function changeShelf(action) {
       }
     }
     $("shelfDialog").close();
-    selectSection(0, name || null);
+    selectSection(filter, name || null);
   } catch (e) {
     $("shelfError").textContent = e.message;
   }
@@ -1017,7 +1454,8 @@ $("organize").onclick = () => {
   sel.add(new Option("＋ 新建书架", ""));
   $("inlineShelf").hidden = true;
   $("inlineShelf").value = "";
-  $("metaPrivateWrap").hidden = !me?.private_mode;
+  $("metaPrivateWrap").hidden = !!me?.lib_private || isSharedItem(detail[0]);
+  $("metaPrivateFixed").hidden = !(me?.private_mode && me?.lib_private);
   $("metaPrivate").checked = privateItems.has(detail[0]);
   $("metaError").textContent = "";
   $("editMeta").showModal();
@@ -1667,6 +2105,7 @@ function openBook(b, n) {
 
 function closeBook() {
   if (!book) return;
+  flushProgress(false);
   stopAutoTurn();
   $("autoTurn").value = "0";
   cleanupWebtoonObserver();
@@ -1931,31 +2370,47 @@ $("reveal").onclick = () => {
 
 $("site").value = store.lastUser || "";
 
-function connections() {
+function syncSavedForProto() {
   const sel = $("saved");
+  if (!sel || !me) return;
+  const list =
+    activeProto === "local"
+      ? []
+      : (me.history || []).filter((x) => detectProtoFromPath(x.path) === activeProto);
   sel.replaceChildren(new Option("选择历史连接", ""));
-  $("savedBox").hidden = !me.history.length;
-  for (const x of me.history) {
+  for (const x of list) {
     const label = x.login ? `${x.saved ? "● " : ""}${x.login} · ${x.path}` : x.path;
     sel.add(new Option(label, x.id));
   }
-  sel.selectedIndex = me.history.length ? 1 : 0;
-  sel.onchange();
+  $("savedBox").hidden = !list.length;
+  $("forget").disabled = true;
+}
+
+function connections() {
+  const remoteHist = (me?.history || []).filter(
+    (x) => detectProtoFromPath(x.path) !== "local"
+  );
+  let defaultProto = me?.local_roots?.length ? "local" : "smb";
+  if (remoteHist.length && !me?.local_roots?.length) {
+    defaultProto = detectProtoFromPath(remoteHist[0].path);
+  }
+  setProtocol(defaultProto, true);
+  if (defaultProto !== "local" && remoteHist.length) {
+    const match = remoteHist[0];
+    $("saved").value = String(match.id);
+    $("saved").onchange();
+  }
 }
 
 $("saved").onchange = () => {
-  const rec = me.history.find((x) => x.id === $("saved").value * 1);
+  const rec = (me?.history || []).find((x) => x.id === $("saved").value * 1);
   $("forget").disabled = !rec;
   if (rec) {
-    const proto = detectProtoFromPath(rec.path);
-    setProtocol(proto, false);
     $("path").value = rec.path.startsWith("local://") ? rec.path.slice(8) : rec.path;
     $("user").value = rec.login || "";
     $("pw").value = "";
-    $("pw").placeholder = rec.saved ? "已保存，留空使用" : proto === "webdav" ? "匿名可留空" : "输入账号密码";
+    $("pw").placeholder = rec.saved ? "已保存，留空使用" : activeProto === "webdav" ? "匿名可留空" : "输入账号密码";
     $("savepw").checked = !!rec.saved;
-  } else {
-    setProtocol(me?.local_roots?.length ? "local" : "smb", true);
   }
   $("remember").checked = true;
 };
@@ -1980,26 +2435,59 @@ $("forget").onclick = async () => {
   }
 };
 
+function syncSpaceSwitch() {
+  const pm = !!me?.private_mode;
+  $("spaceSwitchArea").hidden = !pm;
+  if (!pm) spaceScope = "all";
+  $("spaceAllBtn").classList.toggle("selected", spaceScope === "all");
+  $("spacePrivBtn").classList.toggle("selected", spaceScope === "private");
+}
+
+$("spaceAllBtn").onclick = () => {
+  spaceScope = "all";
+  limit = 60;
+  syncSpaceSwitch();
+  draw();
+};
+$("spacePrivBtn").onclick = () => {
+  spaceScope = "private";
+  limit = 60;
+  syncSpaceSwitch();
+  draw();
+};
+
+function syncSaveLibPrivate() {
+  const show =
+    $("saveLib").checked &&
+    $("saveLibScope").value === "personal" &&
+    !!me?.private_mode;
+  $("saveLibPrivateWrap").hidden = !show;
+  if (!show) $("saveLibPrivate").checked = false;
+}
+
 function syncPrivateControls() {
   const pm = !!me?.private_mode;
-  $("connectPrivateWrap").hidden = !pm;
-  $("myLibPrivateWrap").hidden = !pm;
   $("exportPrivateWrap").hidden = !pm;
   $("clearPrivPw").hidden = !pm;
   $("spaceBanner").hidden = !pm;
   $("whoSpaceBadge").hidden = !pm;
   if (!pm) {
-    $("connectPrivate").checked = false;
-    $("myLibPrivate").checked = false;
     $("exportPrivate").checked = false;
   }
+  syncSaveLibPrivate();
+  syncSpaceSwitch();
+  syncLibFormFields();
 }
 
 async function switchLibrary(item) {
   if (!item) return;
+  flushProgress(false);
   try {
     $("msg").textContent = "";
     me = await request("/connect", { library_id: item.id });
+    if (!me?.private_mode && !item.is_private) {
+      store["lastLib:" + me.name] = String(item.id);
+    }
     closeDetail();
     resetLibrary();
     progress = me.lib_private ? {} : JSON.parse(store["progress:" + me.name] || "{}");
@@ -2028,20 +2516,33 @@ function getDisplayLibraries() {
       exists: true,
       virtual: true,
     });
-    if (me?.private_mode) {
-      out.push({
-        id: "virtual:private",
-        name: "仅独立空间",
-        protocol: "vault",
-        path: "仅查看独立空间书库与单本归入的作品",
-        is_private: true,
-        exists: true,
-        virtual: true,
-      });
-    }
   }
   return out.concat(real);
 }
+
+function formatLibSubpath(item) {
+  if (item.virtual) return item.path;
+  if (item.protocol === "local") {
+    const parts = (item.path || "").replace(/\\/g, "/").split("/").filter(Boolean);
+    if (parts.length > 2) return ".../" + parts.slice(-2).join("/");
+  }
+  return item.path;
+}
+
+function syncManualPanel() {
+  const hasQuick = getDisplayLibraries().length > 0;
+  $("manualToggle").hidden = !hasQuick;
+  const showManual = !hasQuick || manualOpen;
+  $("manualConnectPanel").hidden = !showManual;
+  $("manualToggle").textContent = manualOpen
+    ? "▴ 收起手动连接"
+    : "＋ 手动连接其他存储（SMB / 本地 / WebDAV）";
+}
+
+$("manualToggle").onclick = () => {
+  manualOpen = !manualOpen;
+  syncManualPanel();
+};
 
 function renderQuickLibraries() {
   const box = $("quickLibs");
@@ -2049,32 +2550,48 @@ function renderQuickLibraries() {
   const list = getDisplayLibraries();
   if (!list.length) {
     box.hidden = true;
+    syncManualPanel();
     return;
   }
   box.hidden = false;
   for (const item of list) {
+    const hasReady = item.exists !== false;
+    const faultCount = Number(item.fault_count || 0);
     const cls =
       "quickLibBtn" +
       (item.is_private ? " isPrivate" : "") +
-      (item.virtual ? " virtualLibBtn" : "");
+      (item.virtual ? " virtualLibBtn" : "") +
+      (faultCount > 0 && hasReady ? " hasFault" : "");
     const btn = make("button", cls);
     btn.type = "button";
-    btn.disabled = item.protocol === "local" && item.exists === false;
+    btn.disabled = !hasReady;
     const tag = item.virtual
-      ? item.is_private
-        ? "独立聚合"
-        : "聚合"
+      ? "聚合"
       : item.is_private
-      ? "私密"
+      ? "独立"
+      : item.source_count > 1
+      ? `${item.source_count}源`
       : item.protocol.toUpperCase();
-    btn.append(
+    const badgeLabel = !hasReady
+      ? "未就绪"
+      : faultCount > 0
+      ? `${faultCount}异常`
+      : tag;
+    const head = make("span", "quickLibHead");
+    head.append(
       make("span", "libName", item.name),
-      make("span", "libBadge", item.exists === false ? "待挂载" : tag)
+      make("span", "libBadge" + (faultCount > 0 ? " faultBadge" : ""), badgeLabel)
     );
+    const subText =
+      !item.virtual && item.source_count > 1
+        ? `${item.ready_count || 0}/${item.source_count} 个存储源就绪`
+        : formatLibSubpath(item);
+    btn.append(head, make("span", "quickLibPath", subText));
     btn.title = item.path;
     btn.onclick = () => switchLibrary(item);
     box.append(btn);
   }
+  syncManualPanel();
 }
 
 function renderLibrarySwitcher() {
@@ -2082,12 +2599,11 @@ function renderLibrarySwitcher() {
   const box = $("libSwitchList");
   box.replaceChildren();
   const list = getDisplayLibraries();
-  if (!list.length) {
-    area.hidden = true;
-    return;
-  }
   area.hidden = false;
+  if (!list.length) return;
   for (const item of list) {
+    const hasReady = item.exists !== false;
+    const faultCount = Number(item.fault_count || 0);
     const active = me?.library_id != null && String(me.library_id) === String(item.id);
     const cls =
       (active ? "selected " : "") +
@@ -2095,22 +2611,29 @@ function renderLibrarySwitcher() {
       (item.virtual ? "virtualLibBtn" : "");
     const btn = make("button", cls.trim());
     btn.type = "button";
-    btn.disabled = item.protocol === "local" && item.exists === false;
+    btn.disabled = !hasReady;
     const label = make("span", "shelfLabel", item.name);
-    const badge = make(
-      "span",
-      "number",
-      item.virtual
-        ? item.is_private
-          ? "独立"
-          : "全部"
-        : item.exists === false
-        ? "待挂载"
-        : item.is_private
-        ? "私密"
-        : item.protocol.toUpperCase()
-    );
-    btn.append(label, badge);
+    const badgeText = !hasReady
+      ? "未就绪"
+      : faultCount > 0
+      ? `${faultCount}异常`
+      : item.virtual
+      ? item.is_private
+        ? "独立"
+        : ""
+      : item.is_private
+      ? "独立"
+      : item.source_count > 1
+      ? `${item.source_count}源`
+      : item.protocol === "local"
+      ? ""
+      : item.protocol === "webdav"
+      ? "DAV"
+      : item.protocol.toUpperCase();
+    btn.append(label);
+    if (badgeText) {
+      btn.append(make("span", "number" + (faultCount > 0 || !hasReady ? " faultBadgeText" : ""), badgeText));
+    }
     btn.title = item.path;
     btn.onclick = () => {
       if (!active) switchLibrary(item);
@@ -2120,10 +2643,14 @@ function renderLibrarySwitcher() {
 }
 
 $("saveLib").onchange = () => {
-  $("saveLibName").hidden = !$("saveLib").checked;
+  const show = $("saveLib").checked;
+  $("saveLibName").hidden = !show;
+  $("saveLibScope").hidden = !show;
+  syncSaveLibPrivate();
 };
+$("saveLibScope").onchange = syncSaveLibPrivate;
 
-async function enter(a) {
+async function enter(a, autoConnect = false) {
   me = a;
   store.lastUser = a.name;
   progress = a.lib_private ? {} : JSON.parse(store["progress:" + a.name] || "{}");
@@ -2132,13 +2659,28 @@ async function enter(a) {
   $("profile").hidden = false;
   $("profile").textContent = a.admin ? "管理中心" : "账号与书库";
   $("secret").value = "";
+  spaceScope = "all";
+  manualOpen = false;
   updateHeaderState();
   syncPrivateControls();
   renderLocalRootChips();
   renderQuickLibraries();
   renderLibrarySwitcher();
   connections();
-  if (a.connected) await poll(++epoch);
+  if (a.connected) {
+    await poll(++epoch);
+    return;
+  }
+  if (autoConnect) {
+    const ready = getDisplayLibraries().filter((x) => x.exists !== false);
+    let target = null;
+    if (!a.private_mode) {
+      const lastId = store["lastLib:" + a.name];
+      if (lastId) target = ready.find((x) => String(x.id) === lastId) || null;
+    }
+    if (!target) target = ready.find((x) => x.id === "virtual:all") || ready[0] || null;
+    if (target) await switchLibrary(target);
+  }
 }
 
 $("gate").onsubmit = async (e) => {
@@ -2150,7 +2692,8 @@ $("gate").onsubmit = async (e) => {
         name: $("site").value.trim(),
         pw: $("secret").value,
         keep: $("keep").checked,
-      })
+      }),
+      true
     );
   } catch (err) {
     $("err").textContent = err.message;
@@ -2211,9 +2754,14 @@ async function loadSessions() {
   try {
     const res = await request("/sessions");
     for (const s of res.sessions || []) {
-      const row = document.createElement("div");
-      const label = `${s.name}${s.current ? "（当前）" : ""} · ${s.ip || "-"}`;
-      row.append(make("strong", "", label));
+      const row = make("div", "listItemRow");
+      const main = make("div", "listItemMain");
+      main.append(
+        make("strong", "", s.name),
+        make("small", "", s.ip || "未知来源 IP")
+      );
+      if (s.current) main.append(make("span", "metaPill accentPill", "当前设备"));
+      row.append(main);
       if (!s.current) {
         const kick = make("button", "dangerBtn", "踢出");
         kick.onclick = async () => {
@@ -2236,12 +2784,15 @@ async function loadAuditLogs() {
   try {
     const res = await request("/audit?limit=40");
     for (const log of res.logs || []) {
-      const row = document.createElement("div");
+      const row = make("div", "listItemRow");
+      const main = make("div", "listItemMain");
       const dt = new Date(log.time).toLocaleString();
-      row.append(
-        make("strong", "", `${dt} · ${log.user} · ${log.event}${log.detail ? " (" + log.detail + ")" : ""}`),
-        make("small", "", log.ip || "")
+      main.append(
+        make("strong", "", `${log.user} · ${log.event}${log.detail ? " (" + log.detail + ")" : ""}`),
+        make("small", "", dt)
       );
+      row.append(main);
+      if (log.ip) row.append(make("span", "metaPill", log.ip));
       box.append(row);
     }
   } catch (err) {
@@ -2249,191 +2800,323 @@ async function loadAuditLogs() {
   }
 }
 
-function syncMyLibProtoFields() {
-  const isLocal = $("myLibProto").value === "local";
-  $("myLibUser").hidden = isLocal;
-  $("myLibPw").hidden = isLocal;
-  $("myLibPath").placeholder = isLocal
-    ? "本地目录路径（必须在已授权目录内）"
-    : $("myLibProto").value === "smb"
-    ? "\\\\192.168.1.100\\共享目录\\漫画"
-    : "https://192.168.1.100:5006/comics";
+function formatProtoLabel(proto) {
+  if (proto === "local") return "本地";
+  if (proto === "webdav") return "WebDAV";
+  return (proto || "").toUpperCase();
 }
-$("myLibProto").onchange = syncMyLibProtoFields;
 
-function renderMyLibraries() {
-  const box = $("myLibsList");
-  box.replaceChildren();
-  const list = me?.libraries || [];
-  if (!list.length) {
-    box.append(make("small", "", "暂无已保存的书库。"));
-    return;
+function formatScopeLabel(item) {
+  if (item.is_private) return "独立空间";
+  if (!item.owner) {
+    return item.allowed_users ? `共享 · ${item.allowed_users}` : "共享 · 全员";
   }
-  for (const item of list) {
-    const row = make("div", "libRow");
-    const info = make("div", "libMeta");
-    const title = make("strong", "", item.name);
-    const meta = make(
-      "small",
-      "",
-      `${item.protocol.toUpperCase()} · ${item.path}${item.is_private ? " · 私密" : ""}`
-    );
-    info.append(title, meta);
-    const status = make(
-      "span",
-      "libStatus " + (item.exists === false ? "pending" : "ok"),
-      item.exists === false ? "待挂载" : "已就绪"
-    );
-    row.append(info, status);
-    const openBtn = make("button", "", "进入");
-    openBtn.type = "button";
-    openBtn.disabled = item.protocol === "local" && item.exists === false;
-    openBtn.onclick = () => {
-      $("settings").close();
-      switchLibrary(item);
-    };
-    row.append(openBtn);
-    if (item.can_delete) {
-      const del = make("button", "dangerBtn", "删除");
-      del.type = "button";
-      del.onclick = async () => {
-        if (!confirm(`确认删除书库「${item.name}」？`)) return;
-        try {
-          const res = await request("/libraries/delete", { id: item.id });
-          me.libraries = res.libraries || [];
-          renderMyLibraries();
-          renderQuickLibraries();
-          renderLibrarySwitcher();
-          if (me.admin) loadAdminLibraries();
-        } catch (err) {
-          $("notice").textContent = err.message;
-        }
-      };
-      row.append(del);
+  return "仅自己";
+}
+
+async function browseLibLocal(targetPath) {
+  const box = $("libLocalBrowser");
+  box.hidden = false;
+  box.replaceChildren(make("small", "", "读取目录中…"));
+  try {
+    const q = targetPath ? `?path=${encodeURIComponent(targetPath)}` : "";
+    const res = await request("/local/browse" + q);
+    $("libPath").value = res.current;
+    box.replaceChildren();
+    const bar = make("div", "bar");
+    bar.append(make("span", "", res.current));
+    if (res.parent) {
+      const up = make("button", "", "‹ 上一级");
+      up.type = "button";
+      up.onclick = () => browseLibLocal(res.parent);
+      bar.append(up);
     }
-    box.append(row);
-  }
-}
-
-$("myLibForm").onsubmit = async (e) => {
-  e.preventDefault();
-  try {
-    const res = await request("/libraries", {
-      name: $("myLibName").value.trim(),
-      protocol: $("myLibProto").value,
-      path: $("myLibPath").value.trim(),
-      login: $("myLibUser").value.trim(),
-      pw: $("myLibPw").value,
-      is_private: !!(me?.private_mode && $("myLibPrivate").checked),
-    });
-    me.libraries = res.libraries || [];
-    $("myLibForm").reset();
-    syncMyLibProtoFields();
-    renderMyLibraries();
-    renderQuickLibraries();
-    renderLibrarySwitcher();
-    if (me.admin) loadAdminLibraries();
-    $("notice").textContent = "书库已添加。";
-  } catch (err) {
-    $("notice").textContent = err.message;
-  }
-};
-
-function syncAdminLibProtoFields() {
-  const isLocal = $("admLibProto").value === "local";
-  $("admLibUser").hidden = isLocal;
-  $("admLibPw").hidden = isLocal;
-  $("admLibCreateDirWrap").hidden = !isLocal;
-  $("admLibPath").placeholder = isLocal
-    ? "容器路径（如 /library/alice）"
-    : $("admLibProto").value === "smb"
-    ? "\\\\192.168.1.100\\共享目录\\漫画"
-    : "https://192.168.1.100:5006/comics";
-}
-$("admLibProto").onchange = syncAdminLibProtoFields;
-
-async function loadAdminLibraries() {
-  const box = $("adminLibsList");
-  box.replaceChildren();
-  try {
-    const res = await request("/libraries?scope=admin");
-    const list = res.libraries || [];
-    if (!list.length) {
-      box.append(make("small", "", "尚未登记任何书库。"));
+    const close = make("button", "", "收起");
+    close.type = "button";
+    close.onclick = () => {
+      box.hidden = true;
+    };
+    bar.append(close);
+    box.append(bar);
+    if (!res.dirs?.length) {
+      box.append(make("small", "", "当前目录下没有子文件夹"));
       return;
     }
-    for (const item of list) {
-      const row = make("div", "libRow adminLibRow");
-      const info = make("div", "libMeta");
-      const scopeLabel = item.is_private
-        ? "私密"
-        : item.owner
-        ? `专属:${item.owner}`
-        : item.allowed_users
-        ? `公共:${item.allowed_users}`
-        : "公共:全员";
-      info.append(
-        make("strong", "", `${item.name}（${scopeLabel}）`),
-        make("small", "", `${item.protocol.toUpperCase()} · ${item.path}`)
-      );
-      if (item.protocol === "local" && item.exists === false) {
-        const snippet = `- /宿主机路径:${item.path}`;
-        const code = make("code", "dockerSnippet", snippet);
-        info.append(code);
-      }
-      const status = make(
-        "span",
-        "libStatus " + (item.exists === false ? "pending" : "ok"),
-        item.exists === false ? "待挂载" : "已就绪"
-      );
-      const del = make("button", "dangerBtn", "删除");
-      del.type = "button";
-      del.onclick = async () => {
-        if (!confirm(`确认删除书库登记「${item.name}」？`)) return;
-        try {
-          const r = await request("/libraries/delete", { id: item.id });
-          me.libraries = r.libraries || [];
-          renderQuickLibraries();
-          renderLibrarySwitcher();
-          renderMyLibraries();
-          await loadAdminLibraries();
-        } catch (err) {
-          $("notice").textContent = err.message;
+    for (const d of res.dirs) {
+      const btn = make("button", "", "📁 " + d.name);
+      btn.type = "button";
+      btn.onclick = () => browseLibLocal(d.path);
+      box.append(btn);
+    }
+  } catch (err) {
+    box.replaceChildren(make("small", "", err.message));
+  }
+}
+$("libBrowseBtn").onclick = () => browseLibLocal($("libPath").value.trim());
+
+function syncLibFormFields() {
+  const isNew = $("libTarget").value === "__new__";
+  const isLocal = $("libProto").value === "local";
+  const isPub = $("libScope").value === "public";
+  $("libNewFields").hidden = !isNew;
+  $("libName").required = isNew;
+  $("libAuthRow").hidden = isLocal;
+  $("libAllowedWrap").hidden = !isNew || !isPub;
+  $("libPrivateWrap").hidden = !isNew || isPub;
+  if (isPub) $("libPrivate").checked = false;
+  $("libBrowseBtn").hidden = !(isLocal && me?.local_roots?.length);
+  if (!isLocal) $("libLocalBrowser").hidden = true;
+  $("libSubmitBtn").textContent = isNew ? "创建书库" : "添加到此书库";
+  $("libPath").placeholder = isLocal
+    ? me?.admin
+      ? isNew && isPub
+        ? "如 /library/shared 或物理机目录"
+        : "如 /library/admin/comics 或物理机目录"
+      : "本地目录路径（需在已授权目录范围内）"
+    : $("libProto").value === "smb"
+    ? "\\\\192.168.1.100\\共享目录\\漫画"
+    : "https://192.168.1.100:5006/comics";
+}
+$("libTarget").onchange = syncLibFormFields;
+$("libProto").onchange = syncLibFormFields;
+$("libScope").onchange = syncLibFormFields;
+
+async function loadLibrariesPanel() {
+  const box = $("libsList");
+  box.replaceChildren();
+  const isAdmin = !!me?.admin;
+  $("libsSubtitle").textContent = isAdmin
+    ? "每个逻辑书库可挂载 1 个或多个存储源（本地 / SMB / WebDAV 混挂）。未就绪的本地目录会标记为「未就绪」，可按需补挂载或点击「新建空目录」。出于隐私保护，管理员无法查看其他用户的个人或独立空间书库。"
+    : "每个逻辑书库可挂载多个存储源；某个源故障时其余源仍可正常阅读。";
+  try {
+    let list = me?.libraries || [];
+    if (isAdmin) {
+      const res = await request("/libraries?scope=admin");
+      const dbLibs = res.libraries || [];
+      const seenIds = new Set(dbLibs.map((x) => String(x.id)));
+      const seenPaths = new Set();
+      for (const lib of dbLibs) {
+        for (const s of lib.sources || []) {
+          if (s.protocol === "local") seenPaths.add(s.path);
         }
-      };
-      row.append(info, status, del);
-      box.append(row);
+      }
+      const builtinLibs = (me?.libraries || []).filter(
+        (x) =>
+          String(x.id).startsWith("env:") &&
+          !seenIds.has(String(x.id)) &&
+          !seenPaths.has(x.path)
+      );
+      list = builtinLibs.concat(dbLibs);
+    }
+
+    // Populate #libTarget selector preserving previous selection when still valid
+    const targetSel = $("libTarget");
+    const prevTarget = targetSel.value || "__new__";
+    targetSel.replaceChildren(new Option("＋ 新建逻辑书库", "__new__"));
+    for (const item of list) {
+      const canEditSources =
+        item.id === "env:admin-home" ||
+        (!String(item.id).startsWith("env:") && item.can_delete !== false);
+      if (canEditSources) {
+        targetSel.add(new Option(`＋ 添加存储源到「${item.name}」`, String(item.id)));
+      }
+    }
+    targetSel.value = [...targetSel.options].some((o) => o.value === prevTarget)
+      ? prevTarget
+      : "__new__";
+    syncLibFormFields();
+
+    if (!list.length) {
+      box.append(make("small", "", "尚未配置任何书库。"));
+      return;
+    }
+
+    for (const item of list) {
+      const isBuiltin = String(item.id).startsWith("env:");
+      const sources = item.sources?.length
+        ? item.sources
+        : [
+            {
+              id: "legacy",
+              protocol: item.protocol,
+              path: item.path,
+              exists: item.exists !== false,
+            },
+          ];
+      const readyCount = sources.filter((s) => s.exists !== false).length;
+      const totalCount = sources.length;
+      const statusText =
+        readyCount === 0
+          ? "未就绪"
+          : readyCount < totalCount
+          ? `${readyCount}/${totalCount} 就绪`
+          : "全部就绪";
+      const statusCls = readyCount === totalCount ? "ok" : "pending";
+
+      const card = make("div", "libGroupCard");
+      const head = make("div", "libGroupHead");
+      const titleWrap = make("div", "libGroupTitle");
+      titleWrap.append(
+        make("strong", "", item.name),
+        make("span", "metaPill" + (item.is_private ? " accentPill" : ""), formatScopeLabel(item))
+      );
+      if (isBuiltin) titleWrap.append(make("span", "metaPill", "默认"));
+      titleWrap.append(make("span", "libStatus " + statusCls, statusText));
+
+      const actions = make("div", "libGroupActions");
+      if (!item.owner || item.owner === me.name) {
+        const openBtn = make("button", "", "进入");
+        openBtn.type = "button";
+        openBtn.disabled = readyCount === 0;
+        openBtn.onclick = () => {
+          $("settings").close();
+          switchLibrary(item);
+        };
+        actions.append(openBtn);
+      }
+      const canAddSource =
+        item.id === "env:admin-home" || (!isBuiltin && item.can_delete !== false);
+      if (canAddSource) {
+        const addSrcBtn = make("button", "", "＋ 添加源");
+        addSrcBtn.type = "button";
+        addSrcBtn.onclick = () => {
+          $("libTarget").value = String(item.id);
+          syncLibFormFields();
+          $("libPath").focus();
+          $("libForm").scrollIntoView({ behavior: "smooth", block: "center" });
+        };
+        actions.append(addSrcBtn);
+      }
+      if (!isBuiltin && item.can_delete !== false) {
+        const del = make("button", "dangerBtn", "删除");
+        del.type = "button";
+        del.onclick = async () => {
+          if (!confirm(`确认删除书库「${item.name}」及其全部存储源？`)) return;
+          try {
+            const r = await request("/libraries/delete", { id: item.id });
+            me.libraries = r.libraries || [];
+            renderQuickLibraries();
+            renderLibrarySwitcher();
+            await loadLibrariesPanel();
+          } catch (err) {
+            $("notice").textContent = err.message;
+          }
+        };
+        actions.append(del);
+      }
+      head.append(titleWrap, actions);
+
+      const srcList = make("div", "sourceList");
+      for (const s of sources) {
+        const sRow = make("div", "sourceSubRow");
+        const sMain = make("div", "sourceSubMain");
+        const line = make("div", "libPathLine");
+        line.append(
+          make("span", "protoChip", formatProtoLabel(s.protocol)),
+          make("span", "libPathText", s.path),
+          make("span", "libStatus " + (s.exists === false ? "pending" : "ok"), s.exists === false ? "未就绪" : "就绪")
+        );
+        sMain.append(line);
+        if (isAdmin && s.protocol === "local" && s.exists === false) {
+          sMain.append(make("code", "dockerSnippet", `- /宿主机路径:${s.path}`));
+        }
+        const sActs = make("div", "sourceSubActions");
+        if (isAdmin && s.protocol === "local" && s.exists === false) {
+          const mkBtn = make("button", "", "新建空目录");
+          mkBtn.type = "button";
+          mkBtn.onclick = async () => {
+            try {
+              const r = await request(`/libraries/${encodeURIComponent(item.id)}/sources/mkdir`, {
+                source_id: s.id,
+              });
+              me.libraries = r.libraries || [];
+              renderQuickLibraries();
+              renderLibrarySwitcher();
+              await loadLibrariesPanel();
+              $("notice").textContent = `已创建目录：${s.path}`;
+            } catch (err) {
+              $("notice").textContent = err.message;
+            }
+          };
+          sActs.append(mkBtn);
+        }
+        if (totalCount > 1 && !isBuiltin && item.can_delete !== false && s.id !== "env" && s.id !== "legacy") {
+          const rmBtn = make("button", "dangerBtn", "移除");
+          rmBtn.type = "button";
+          rmBtn.onclick = async () => {
+            if (!confirm(`确认从「${item.name}」移除存储源 ${s.path}？`)) return;
+            try {
+              const r = await request(`/libraries/${encodeURIComponent(item.id)}/sources/delete`, {
+                source_id: s.id,
+              });
+              me.libraries = r.libraries || [];
+              renderQuickLibraries();
+              renderLibrarySwitcher();
+              await loadLibrariesPanel();
+              $("notice").textContent = "已移除存储源。";
+            } catch (err) {
+              $("notice").textContent = err.message;
+            }
+          };
+          sActs.append(rmBtn);
+        }
+        sRow.append(sMain);
+        if (sActs.childElementCount) sRow.append(sActs);
+        srcList.append(sRow);
+      }
+
+      card.append(head, srcList);
+      box.append(card);
     }
   } catch (err) {
     box.append(make("small", "", err.message));
   }
 }
 
-$("adminLibForm").onsubmit = async (e) => {
+$("libForm").onsubmit = async (e) => {
   e.preventDefault();
+  const target = $("libTarget").value || "__new__";
+  const isNew = target === "__new__";
+  const scope = $("libScope").value;
+  const isPub = scope === "public";
+  const isPriv = !isPub && $("libPrivate").checked;
   try {
-    const res = await request("/libraries", {
-      name: $("admLibName").value.trim(),
-      protocol: $("admLibProto").value,
-      path: $("admLibPath").value.trim(),
-      owner: $("admLibOwner").value.trim(),
-      allowed_users: $("admLibAllowed").value.trim(),
-      login: $("admLibUser").value.trim(),
-      pw: $("admLibPw").value,
-      create_dir: $("admLibCreateDir").checked,
-    });
+    let res;
+    if (isNew) {
+      res = await request("/libraries", {
+        name: $("libName").value.trim(),
+        protocol: $("libProto").value,
+        path: $("libPath").value.trim(),
+        owner: isPub ? "" : me.name,
+        is_public: isPub,
+        allowed_users: isPub ? $("libAllowed").value.trim() : "",
+        login: $("libUser").value.trim(),
+        pw: $("libPw").value,
+        is_private: isPriv,
+      });
+    } else {
+      res = await request(`/libraries/${encodeURIComponent(target)}/sources`, {
+        protocol: $("libProto").value,
+        path: $("libPath").value.trim(),
+        login: $("libUser").value.trim(),
+        pw: $("libPw").value,
+      });
+    }
     me.libraries = res.libraries || [];
-    $("adminLibForm").reset();
-    $("admLibCreateDir").checked = true;
-    syncAdminLibProtoFields();
+    $("libForm").reset();
+    $("libTarget").value = "__new__";
+    $("libLocalBrowser").hidden = true;
+    syncLibFormFields();
     renderQuickLibraries();
     renderLibrarySwitcher();
-    renderMyLibraries();
-    await loadAdminLibraries();
-    $("notice").textContent =
-      res.library?.exists === false
-        ? "已登记路径（待挂载），请按列表中的 Docker 映射行挂载后重启容器。"
-        : "书库已登记并就绪。";
+    await loadLibrariesPanel();
+    if (isNew && isPriv && !me?.private_mode) {
+      $("notice").textContent = "已添加到独立空间（使用独立密码登录后可见）。";
+    } else if (res.library?.fault_count > 0) {
+      $("notice").textContent = "已登记存储源（未就绪），可在上方点击「新建空目录」或按挂载提示完成挂载。";
+    } else {
+      $("notice").textContent = isNew ? "书库已创建并就绪。" : "存储源已添加到书库。";
+    }
   } catch (err) {
     $("notice").textContent = err.message;
   }
@@ -2462,7 +3145,7 @@ $("clearPrivPw").onclick = async () => {
     $("privNormalPw").focus();
     return;
   }
-  if (!confirm("确认清除独立空间密码？已保存的私密远程凭据密码将被清空。")) return;
+  if (!confirm("确认清除独立空间密码？已保存的独立空间远程凭据密码将被清空。")) return;
   try {
     me = await request("/private-password", {
       action: "clear",
@@ -2472,7 +3155,7 @@ $("clearPrivPw").onclick = async () => {
     syncPrivateControls();
     renderQuickLibraries();
     renderLibrarySwitcher();
-    renderMyLibraries();
+    loadLibrariesPanel();
     $("notice").textContent = "已清除独立空间密码。";
   } catch (err) {
     $("notice").textContent = err.message;
@@ -2502,24 +3185,37 @@ $("importInput").onchange = async () => {
   }
 };
 
+const settingsMeta = {
+  libs: ["书库管理", "管理你的个人、共享与独立空间存储源"],
+  account: ["账号与数据", "修改登录密码、独立空间密码、备份与在线会话"],
+  "admin-users": ["用户管理", "创建或管理站点账号、编辑权限与目录范围"],
+  "admin-net": ["网络与安全", "热生效配置反向代理、网段白名单与日志级别"],
+  "admin-system": ["翻译与日志", "配置漫画内嵌翻译引擎并查看安全审计记录"],
+};
+
 function selectSettingsTab(tabName) {
   const isAdmin = !!me?.admin;
   let target = tabName;
-  if (!isAdmin && target?.startsWith("admin-")) target = "mylibs";
-  if (!target) target = isAdmin ? "admin-libs" : "mylibs";
+  if (!isAdmin && target?.startsWith("admin-")) target = "libs";
+  if (!target) target = "libs";
   activeSettingsTab = target;
-  for (const btn of $("settingsTabs").querySelectorAll("button")) {
-    const isAdminBtn = btn.classList.contains("adminTab");
-    btn.hidden = isAdminBtn && !isAdmin;
-    btn.classList.toggle("selected", btn.dataset.tab === target);
+  const [title, desc] = settingsMeta[target] || settingsMeta.libs;
+  $("settingsPageTitle").textContent = title;
+  $("settingsPageDesc").textContent = desc;
+  for (const el of $("settingsTabs").querySelectorAll(".adminTab, button")) {
+    const isAdminEl = el.classList.contains("adminTab");
+    el.hidden = isAdminEl && !isAdmin;
+    if (el.tagName === "BUTTON") {
+      el.classList.toggle("selected", el.dataset.tab === target);
+    }
   }
   for (const panel of $("settings").querySelectorAll(".tabPanel")) {
     panel.hidden = panel.dataset.panel !== target;
   }
-  if (target === "mylibs") renderMyLibraries();
-  else if (target === "security") loadSessions();
-  else if (target === "admin-libs" && isAdmin) loadAdminLibraries();
+  if (target === "libs") loadLibrariesPanel();
+  else if (target === "account") loadSessions();
   else if (target === "admin-users" && isAdmin) users({});
+  else if (target === "admin-net" && isAdmin) loadSystemConfig();
   else if (target === "admin-system" && isAdmin) {
     loadTranslateConfig();
     loadAuditLogs();
@@ -2532,19 +3228,19 @@ for (const btn of $("settingsTabs").querySelectorAll("button")) {
 
 function openSettingsModal(preferredTab = "") {
   $("notice").textContent = "";
-  $("who").textContent = me.name + (me.admin ? " · 管理员" : me.editor ? " · 可编辑" : " · 只读");
+  $("who").textContent = me.name;
+  $("whoRole").textContent = me.admin ? "管理员" : me.editor ? "可编辑" : "只读";
+  $("whoAvatar").textContent = (me.name || "?").slice(0, 1).toUpperCase();
   $("adminarea").hidden = !me.admin;
   syncPrivateControls();
-  syncMyLibProtoFields();
-  syncAdminLibProtoFields();
-  const nextTab = preferredTab || activeSettingsTab || (me.admin ? "admin-libs" : "mylibs");
+  syncLibFormFields();
+  const nextTab = preferredTab || activeSettingsTab || "libs";
   selectSettingsTab(nextTab);
   $("settings").showModal();
 }
 
 $("profile").onclick = () => openSettingsModal();
-$("openLibSettings").onclick = () =>
-  openSettingsModal(me?.admin ? "admin-libs" : "mylibs");
+$("openLibSettings").onclick = () => openSettingsModal("libs");
 $("dismiss").onclick = () => $("settings").close();
 $("settings").onclose = () => {
   $("newuser").reset();
@@ -2571,7 +3267,7 @@ function syncSuggestedUserHome() {
   if (userHomeTouched || $("newuser").dataset.reset) return;
   const baseRoot = (me?.local_roots?.[0] || "/library").replace(/[\\/]+$/, "");
   const nick = $("nickname").value.trim();
-  $("userHomePath").value = nick ? `${baseRoot}/${nick}` : "";
+  $("userHomePath").value = nick ? `${baseRoot}/${nick}/default` : "";
 }
 $("nickname").addEventListener("input", syncSuggestedUserHome);
 $("userHomePath").addEventListener("input", () => {
@@ -2591,7 +3287,8 @@ function resetForm() {
   $("allowWrap").hidden = false;
   $("homePathWrap").hidden = false;
   $("userHomePath").value = "";
-  $("userRoots").hidden = false;
+  $("userRootsAdv").hidden = false;
+  $("userRootsAdv").open = false;
   $("cancelReset").hidden = true;
   $("userSubmit").textContent = "创建普通账号";
 }
@@ -2607,12 +3304,17 @@ async function users(data) {
     $("people").replaceChildren();
     for (const u of result.users) {
       if (u.name === me.name || u.name === "admin") continue;
-      const row = document.createElement("div");
+      const row = make("div", "userRow");
+      const head = make("div", "userRowHead");
       const roleText = !u.active ? "已停用" : u.admin ? "管理员" : u.editor ? "可编辑" : "只读";
-      const rootHint = u.local_roots ? ` [${u.local_roots}]` : "";
-      const nameEl = make("strong", "", u.name + " · " + roleText + rootHint);
-      row.append(nameEl);
+      head.append(
+        make("strong", "", u.name),
+        make("span", "metaPill" + (!u.active ? " warnPill" : u.admin ? " accentPill" : ""), roleText)
+      );
+      if (u.local_roots) head.append(make("span", "metaPill", u.local_roots));
+      row.append(head);
 
+      const actWrap = make("div", "userRowActions");
       const actions = [
         ["editor", u.editor ? "改只读" : "允许编辑"],
         ["roots", "目录权限"],
@@ -2638,7 +3340,7 @@ async function users(data) {
             $("nickname").readOnly = true;
             $("allowWrap").hidden = true;
             $("homePathWrap").hidden = true;
-            $("userRoots").hidden = true;
+            $("userRootsAdv").hidden = true;
             $("cancelReset").hidden = false;
             $("initial").focus();
             $("newuser").dataset.reset = "1";
@@ -2652,15 +3354,16 @@ async function users(data) {
               : `确认对 ${u.name} 执行「${label}」？该用户需要重新登录。`;
           if (confirm(msg)) users({ action, name: u.name });
         };
-        row.append(b);
+        actWrap.append(b);
       }
+      row.append(actWrap);
       $("people").append(row);
     }
     if (data.action) {
       $("notice").textContent = "账号设置已更新。";
       resetForm();
       if (data.action === "create" || data.action === "delete") {
-        loadAdminLibraries();
+        loadLibrariesPanel();
       }
     }
   } catch (e) {
@@ -2715,6 +3418,70 @@ $("clearTrKey").onclick = async () => {
   if (!confirm("确认清除已保存的 LLM API Key？")) return;
   await request("/translate/config", { clear_llm_key: true });
   await loadTranslateConfig();
+};
+
+/* Hot-reloadable system config (Admin) */
+function applySysConfigUI(cfg) {
+  $("sysTrustProxy").checked = !!cfg.trust_proxy;
+  $("sysCookieSecure").value = cfg.cookie_secure_mode || "auto";
+  $("sysAllowedHosts").value = cfg.allowed_hosts || "";
+  $("sysClientNets").value = cfg.allowed_client_nets || "";
+  $("sysNasNets").value = cfg.allowed_nas_nets || "";
+  $("sysAllowPublicWebdav").checked = !!cfg.allow_public_webdav;
+  $("sysWebdavVerifyTls").checked = !!cfg.webdav_verify_tls;
+  $("sysDefaultLocalRoots").value = cfg.default_user_local_roots || "none";
+  $("sysLogLevel").value = cfg.log_level || "INFO";
+
+  const roots = cfg.local_roots?.length ? cfg.local_roots.join("、") : "未配置";
+  $("sysCfgInfo").textContent =
+    `启动级只读项：内置 TLS = ${cfg.tls_enabled ? "已开启" : "已关闭（推荐由反代终结 HTTPS）"} · ` +
+    `本地目录全局上限 (MOYU_LOCAL_ROOTS) = ${roots}。` +
+    `当前 Cookie Secure 实际生效值：${cfg.cookie_secure_effective ? "开启" : "关闭"}。`;
+  const ov = cfg.overridden || [];
+  $("sysCfgState").textContent = ov.length
+    ? `当前已有 ${ov.length} 项通过网页覆盖持久化：${ov.join(", ")}`
+    : "当前全部采用环境变量默认值。";
+}
+
+async function loadSystemConfig() {
+  try {
+    const cfg = await request("/system/config");
+    applySysConfigUI(cfg);
+  } catch (err) {
+    $("sysCfgState").textContent = err.message;
+  }
+}
+
+$("sysConfigForm").onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    const cfg = await request("/system/config", {
+      trust_proxy: $("sysTrustProxy").checked,
+      cookie_secure_mode: $("sysCookieSecure").value,
+      allowed_hosts: $("sysAllowedHosts").value.trim(),
+      allowed_client_nets: $("sysClientNets").value.trim(),
+      allowed_nas_nets: $("sysNasNets").value.trim(),
+      allow_public_webdav: $("sysAllowPublicWebdav").checked,
+      webdav_verify_tls: $("sysWebdavVerifyTls").checked,
+      default_user_local_roots: $("sysDefaultLocalRoots").value.trim() || "none",
+      log_level: $("sysLogLevel").value,
+    });
+    applySysConfigUI(cfg);
+    $("notice").textContent = "网络与安全设置已保存并立即生效。";
+  } catch (err) {
+    $("notice").textContent = err.message;
+  }
+};
+
+$("resetSysConfigBtn").onclick = async () => {
+  if (!confirm("确认清除所有网页覆盖项，恢复为环境变量默认值？")) return;
+  try {
+    const cfg = await request("/system/config", { reset: true });
+    applySysConfigUI(cfg);
+    $("notice").textContent = "已恢复为环境变量默认设置。";
+  } catch (err) {
+    $("notice").textContent = err.message;
+  }
 };
 
 /* Safe pure-DOM Markdown renderer (zero innerHTML) */
@@ -2861,6 +3628,7 @@ new ResizeObserver(applyTextSize).observe(textViewport);
 
 function closeDoc() {
   if (saving || (dirty && !confirm("放弃未保存的修改？"))) return;
+  flushProgress(false);
   popup.close();
   dirty = false;
   doc = null;
@@ -3008,14 +3776,54 @@ $("pdfSearchBtn").onclick = async () => {
     box.replaceChildren(make("span", "", err.message));
   }
 };
+function updateDocOrgControls() {
+  if (!entry) {
+    $("docFavBtn").hidden = true;
+    $("docShelfSelect").hidden = true;
+    return;
+  }
+  const m = info(entry);
+  $("docFavBtn").hidden = false;
+  $("docFavBtn").textContent = m.favorite ? "★ 已收藏" : "☆ 收藏";
+  $("docFavBtn").classList.toggle("isFav", m.favorite);
+  const sel = $("docShelfSelect");
+  sel.hidden = false;
+  sel.replaceChildren(new Option("未归架", ""));
+  for (const n of shelves) sel.add(new Option(n, n));
+  sel.value = m.shelf || "";
+}
+$("docFavBtn").onclick = () => entry && toggleFavorite(entry[0]);
+$("docShelfSelect").onchange = async () => {
+  if (!entry) return;
+  const key = entry[0];
+  const existing = catalog[key] || {};
+  try {
+    await shelfUpdate({
+      action: "save",
+      key,
+      name: $("docShelfSelect").value,
+      title: existing.title || "",
+      author: existing.author || "",
+      lang: existing.lang || "",
+      intro: existing.intro || "",
+      tags: existing.tags || [],
+    });
+    updateDocOrgControls();
+    draw();
+  } catch (err) {
+    statusBox.textContent = err.message;
+    updateDocOrgControls();
+  }
+};
+
 function updateDocPrivateButton() {
-  if (!entry || !me?.private_mode) {
+  if (!entry || me?.lib_private || isSharedItem(entry[0])) {
     $("docPrivateBtn").hidden = true;
     return;
   }
   const isPriv = privateItems.has(entry[0]);
   $("docPrivateBtn").hidden = false;
-  $("docPrivateBtn").textContent = isPriv ? "移出独立空间" : "归入独立空间";
+  $("docPrivateBtn").textContent = isPriv ? "移回普通空间" : "移入独立空间";
 }
 $("docPrivateBtn").onclick = () =>
   entry && toggleItemsPrivate([entry[0]], !privateItems.has(entry[0]));
@@ -3040,7 +3848,7 @@ async function openDoc(b, success = "") {
   $("annotations").textContent = "";
   $("pdfHits").replaceChildren();
   $("pdfSearch").value = "";
-  for (const id of ["mdMode", "docPrivateBtn", "docDownload", "pdfTools", "pdfHits", "docBackups", "epubBar", "wordMode", "typeTools", "paging", "edit", "sync", "preview"]) {
+  for (const id of ["docFavBtn", "docShelfSelect", "mdMode", "docPrivateBtn", "docDownload", "pdfTools", "pdfHits", "docBackups", "epubBar", "wordMode", "typeTools", "paging", "edit", "sync", "preview"]) {
     $(id).hidden = true;
   }
   statusBox.textContent = "正在打开…";
@@ -3060,6 +3868,7 @@ async function openDoc(b, success = "") {
     const editable = doc.kind !== "pdf" && doc.kind !== "epub" && me.editor && (!isWord() || readable);
     $("edit").hidden = !editable;
     $("docDownload").hidden = false;
+    updateDocOrgControls();
     updateDocPrivateButton();
     $("docBackups").hidden = !(me.editor && ["txt", "md", "doc", "docx"].includes(doc.kind));
     $("edit").textContent = "编辑";

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import re
 import time
 from collections import OrderedDict
 from typing import Any
@@ -58,6 +59,17 @@ def _is_private_lib(request: web.Request) -> bool:
     return bool(session.get("private_mode") and session.get("lib_private"))
 
 
+def _can_see_private_shelves(request: web.Request) -> bool:
+    session = request["a"]
+    if not session.get("private_mode"):
+        return False
+    return bool(session.get("lib_private") or session.get("library_id") == "virtual:all")
+
+
+def _has_item(lib: Any, key: str) -> bool:
+    return key in lib.books or key in lib.docs
+
+
 def _is_key_private_in_session(request: web.Request, key: str) -> bool:
     session = request["a"]
     if not session.get("private_mode"):
@@ -71,7 +83,8 @@ class ShelfService:
 
     def __init__(self, db: Database) -> None:
         self.db = db
-        self.workers = asyncio.Semaphore(2)
+        self.workers = asyncio.Semaphore(4)
+        self._inflight_thumbs: dict[tuple[int, str, int], asyncio.Future[bytes]] = {}
 
     def names(self, owner: str, include_private: bool = False) -> list[str]:
         if include_private:
@@ -94,7 +107,7 @@ class ShelfService:
         extra_private_keys: set[str] | None = None,
     ) -> dict[str, dict[str, Any]]:
         result: dict[str, dict[str, Any]] = {}
-        keys = [item[0] for item in items if item[2]]
+        keys = [item[0] for item in items]
         extra = set(extra_private_keys) if (not include_private and extra_private_keys) else set()
         for idx in range(0, len(keys), 400):
             batch = keys[idx : idx + 400]
@@ -206,6 +219,13 @@ class ShelfService:
             for row in rows
         }
 
+    def private_progress_keys(self, owner: str) -> set[str]:
+        rows = self.db.execute(
+            "SELECT item FROM progress WHERE owner = ? AND COALESCE(is_private, 0) = 1",
+            (owner,),
+        )
+        return {row[0] for row in rows}
+
     def private_item_keys(self, owner: str) -> set[str]:
         rows = self.db.execute(
             "SELECT item FROM private_items WHERE owner = ?", (owner,)
@@ -266,8 +286,6 @@ class ShelfService:
         return sorted(self.private_item_keys(owner))
 
     async def handle_private_items(self, request: web.Request) -> web.Response:
-        if not request["a"].get("private_mode"):
-            return fail("仅在独立空间下可调整私密归属。", 403)
         owner = request["u"]["name"]
         try:
             payload = await request.json()
@@ -287,13 +305,30 @@ class ShelfService:
         except Exception:
             return fail("无效的独立空间参数。", 400)
 
+        in_priv_mode = bool(request["a"].get("private_mode"))
+        if make_private:
+            if not (in_priv_mode or bool(request["u"]["private_verifier"])):
+                return fail("请先在「管理中心 → 账号与数据」设置独立空间密码。", 403)
+            lib = request.get("lib") or request["a"].get("lib")
+            if bool(request["a"].get("lib_shared")) or (
+                lib is not None and any(lib.is_key_shared(k) for k in keys)
+            ):
+                return fail("共享书库中的内容不能移入独立空间。", 400)
+        elif not in_priv_mode:
+            return fail("仅在独立空间登录后可移回普通空间。", 403)
+
         updated = self.set_items_private(
             owner,
             keys,
             make_private,
             in_private_lib=_is_private_lib(request),
         )
-        return web.json_response({"private_items": updated})
+        return web.json_response(
+            {
+                "private_items": updated if in_priv_mode else [],
+                "moved": len(keys),
+            }
+        )
 
     def list_bookmarks(self, owner: str, book_key: str) -> list[dict[str, Any]]:
         rows = self.db.execute(
@@ -424,12 +459,13 @@ class ShelfService:
             return list(dict.fromkeys(tag.strip() for tag in raw_tags))
 
         try:
-            is_priv = _is_private_lib(request)
-            priv_flag = int(is_priv)
+            is_priv_lib = _is_private_lib(request)
+            can_priv_shelves = _can_see_private_shelves(request)
+            priv_flag = int(is_priv_lib)
             action = field("action", 12)
             name = field("name", 32)
             old = field("old", 32)
-            current = self.names(owner, include_private=is_priv)
+            current = self.names(owner, include_private=can_priv_shelves)
             touched_keys: list[str] = []
 
             if action in ("create", "rename"):
@@ -465,7 +501,7 @@ class ShelfService:
                     )
                 elif action == "save":
                     key = field("key", 24)
-                    if key not in lib.books:
+                    if not _has_item(lib, key):
                         return fail("书目已变化，请刷新。", 404)
                     if name and name not in current:
                         return fail("请重新选择书架。")
@@ -499,7 +535,7 @@ class ShelfService:
                     touched_keys = [key]
                 elif action == "favorite":
                     key = field("key", 24)
-                    if key not in lib.books:
+                    if not _has_item(lib, key):
                         return fail("书目已变化，请刷新。", 404)
                     existing = self._get_existing_row(owner, key)
                     new_fav = (
@@ -523,9 +559,9 @@ class ShelfService:
                     if (
                         not isinstance(raw_keys, list)
                         or not 1 <= len(raw_keys) <= MAX_BATCH_KEYS
-                        or any(not isinstance(k, str) or k not in lib.books for k in raw_keys)
+                        or any(not isinstance(k, str) or not _has_item(lib, k) for k in raw_keys)
                     ):
-                        return fail("请选择有效的漫画书目。")
+                        return fail("请选择有效的书目。")
                     op = field("op", 16)
                     keys = list(dict.fromkeys(raw_keys))
                     if op == "shelf":
@@ -534,7 +570,11 @@ class ShelfService:
                         for k in keys:
                             m = self._get_existing_row(owner, k)
                             m["shelf"] = name
-                            self._upsert_meta(owner, k, m, is_private=priv_flag)
+                            item_priv = int(
+                                _is_key_private_in_session(request, k)
+                                or self.is_item_private(owner, k)
+                            )
+                            self._upsert_meta(owner, k, m, is_private=item_priv)
                     elif op == "add_tags":
                         try:
                             new_tags = validate_tags(payload.get("tags", []))
@@ -544,13 +584,21 @@ class ShelfService:
                             m = self._get_existing_row(owner, k)
                             merged = list(dict.fromkeys([*m["tags"], *new_tags]))[:MAX_TAGS]
                             m["tags"] = merged
-                            self._upsert_meta(owner, k, m, is_private=priv_flag)
+                            item_priv = int(
+                                _is_key_private_in_session(request, k)
+                                or self.is_item_private(owner, k)
+                            )
+                            self._upsert_meta(owner, k, m, is_private=item_priv)
                     elif op == "favorite":
                         fav_val = bool(payload.get("favorite", True))
                         for k in keys:
                             m = self._get_existing_row(owner, k)
                             m["favorite"] = fav_val
-                            self._upsert_meta(owner, k, m, is_private=priv_flag)
+                            item_priv = int(
+                                _is_key_private_in_session(request, k)
+                                or self.is_item_private(owner, k)
+                            )
+                            self._upsert_meta(owner, k, m, is_private=item_priv)
                     elif op == "auto_meta":
                         overwrite = bool(payload.get("overwrite", False))
                         for k in keys:
@@ -566,7 +614,11 @@ class ShelfService:
                                 m["intro"] = parsed["intro"]
                             if parsed.get("tags") and (overwrite or not m["tags"]):
                                 m["tags"] = list(dict.fromkeys([*m["tags"], *parsed["tags"]]))[:MAX_TAGS]
-                            self._upsert_meta(owner, k, m, is_private=priv_flag)
+                            item_priv = int(
+                                _is_key_private_in_session(request, k)
+                                or self.is_item_private(owner, k)
+                            )
+                            self._upsert_meta(owner, k, m, is_private=item_priv)
                     else:
                         return fail("未知的批量操作。")
                     touched_keys = keys
@@ -583,7 +635,7 @@ class ShelfService:
                 else {}
             )
             return web.json_response(
-                {"shelves": self.names(owner, include_private=is_priv), "meta": meta}
+                {"shelves": self.names(owner, include_private=can_priv_shelves), "meta": meta}
             )
         except ValueError:
             return fail("请检查书目资料和书架名称的长度。")
@@ -604,19 +656,54 @@ class ShelfService:
             lib.thumbs = OrderedDict()
         cache = lib.thumbs
         cache_key = (key, page)
+        private_mode = bool(request["a"].get("private_mode"))
 
-        async with self.workers:
-            if cache_key not in cache:
-                try:
-                    cache[cache_key] = await asyncio.to_thread(
-                        _resize_image, lib, book, page
-                    )
-                except Exception as exc:
-                    raise web.HTTPNotFound() from exc
-                if len(cache) > THUMB_CACHE_SIZE:
-                    cache.popitem(last=False)
+        data = cache.get(cache_key)
+        if data is not None:
             cache.move_to_end(cache_key)
-            return web.Response(body=cache[cache_key], content_type="image/jpeg")
+        else:
+            flight_key = (id(lib), key, page)
+            fut = self._inflight_thumbs.get(flight_key)
+            if fut is None:
+                loop = asyncio.get_running_loop()
+                fut = loop.create_future()
+                self._inflight_thumbs[flight_key] = fut
+                try:
+                    async with self.workers:
+                        rendered = await asyncio.to_thread(_resize_image, lib, book, page)
+                    cache[cache_key] = rendered
+                    cache.move_to_end(cache_key)
+                    if len(cache) > THUMB_CACHE_SIZE:
+                        cache.popitem(last=False)
+                    fut.set_result(rendered)
+                except Exception as exc:
+                    if not fut.done():
+                        fut.set_exception(exc)
+                    raise web.HTTPNotFound() from exc
+                finally:
+                    self._inflight_thumbs.pop(flight_key, None)
+            try:
+                data = await asyncio.shield(fut)
+            except Exception as exc:
+                raise web.HTTPNotFound() from exc
+
+        if private_mode:
+            return web.Response(
+                body=data,
+                content_type="image/jpeg",
+                headers={"Cache-Control": "no-store"},
+            )
+        etag = f'W/"t-{key}-{page}-{len(data)}"'
+        if request.headers.get("If-None-Match") == etag:
+            return web.Response(
+                status=304,
+                headers={"ETag": etag, "Cache-Control": "private, max-age=300"},
+            )
+        return web.Response(
+            body=data,
+            content_type="image/jpeg",
+            headers={"ETag": etag, "Cache-Control": "private, max-age=300"},
+        )
 
     async def handle_export(self, request: web.Request) -> web.Response:
         owner = request["u"]["name"]
@@ -701,12 +788,13 @@ class ShelfService:
             )
             payload["private_shelves"] = [r[0] for r in priv_shelf_rows]
             payload["private_items"] = sorted(self.private_item_keys(owner))
+        safe_owner = re.sub(r"[^A-Za-z0-9._-]", "_", owner) or "user"
         body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
         return web.Response(
             body=body,
             content_type="application/json",
             headers={
-                "Content-Disposition": f'attachment; filename="moyu-{owner}-backup.json"'
+                "Content-Disposition": f'attachment; filename="moyu-{safe_owner}-backup.json"'
             },
         )
 

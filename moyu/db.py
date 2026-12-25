@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -86,6 +87,16 @@ CREATE TABLE IF NOT EXISTS libraries(
     created_by TEXT DEFAULT '',
     stamp REAL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS library_sources(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    library_id INTEGER NOT NULL,
+    protocol TEXT NOT NULL,
+    path TEXT NOT NULL,
+    login TEXT DEFAULT '',
+    pw BLOB DEFAULT NULL,
+    pw_scope TEXT DEFAULT '',
+    stamp REAL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS settings(
     key TEXT PRIMARY KEY,
     value TEXT
@@ -126,10 +137,15 @@ class Database:
         _safe_chmod(self.state_dir, 0o700)
 
         self.path = self.state_dir / "users.sqlite3"
-        self.conn = sqlite3.connect(self.path)
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(self.path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.conn.execute("PRAGMA synchronous=NORMAL;")
         self.conn.execute("PRAGMA busy_timeout=5000;")
+        self.conn.execute("PRAGMA temp_store=MEMORY;")
+        self.conn.execute("PRAGMA cache_size=-16000;")
+        self.conn.execute("PRAGMA foreign_keys=ON;")
         self.conn.executescript(SCHEMA)
         self._migrate()
         _safe_chmod(self.path, 0o600)
@@ -185,9 +201,24 @@ class Database:
             ):
                 if col not in library_cols:
                     self.conn.execute(f"ALTER TABLE libraries ADD COLUMN {col} {ddl}")
+            self.conn.execute(
+                "INSERT INTO library_sources(library_id, protocol, path, login, pw, pw_scope, stamp) "
+                "SELECT id, protocol, path, COALESCE(login, ''), pw, COALESCE(pw_scope, ''), COALESCE(stamp, 0) "
+                "FROM libraries "
+                "WHERE id NOT IN (SELECT DISTINCT library_id FROM library_sources)"
+            )
+            for idx_sql in (
+                "CREATE INDEX IF NOT EXISTS idx_library_sources_lib ON library_sources(library_id)",
+                "CREATE INDEX IF NOT EXISTS idx_libraries_owner_priv ON libraries(owner, is_private)",
+                "CREATE INDEX IF NOT EXISTS idx_catalog_owner_shelf ON catalog(owner, shelf)",
+                "CREATE INDEX IF NOT EXISTS idx_progress_owner_priv ON progress(owner, is_private)",
+                "CREATE INDEX IF NOT EXISTS idx_audit_stamp ON audit_log(stamp DESC)",
+            ):
+                self.conn.execute(idx_sql)
 
     def execute(self, sql: str, params: tuple | list = ()) -> sqlite3.Cursor:
-        return self.conn.execute(sql, params)
+        with self._lock:
+            return self.conn.execute(sql, params)
 
     def get_setting(self, key: str, default: str = "") -> str:
         row = self.conn.execute(
@@ -234,7 +265,9 @@ class Database:
         ]
 
     def commit(self) -> None:
-        self.conn.commit()
+        with self._lock:
+            self.conn.commit()
 
     def close(self) -> None:
-        self.conn.close()
+        with self._lock:
+            self.conn.close()

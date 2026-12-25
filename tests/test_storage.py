@@ -48,40 +48,43 @@ class TestLocalBackend(unittest.IsolatedAsyncioTestCase):
 
             backend = LocalBackend(root)
             lib = Library(backend)
-            first = backend.list_dir(lib.path)
-            self.assertTrue(any(e.name == "note.txt" for e in first))
+            try:
+                first = backend.list_dir(lib.path)
+                self.assertTrue(any(e.name == "note.txt" for e in first))
 
-            scan_first = lib.folder(lib.path)
-            await lib.scan(scan_first)
+                scan_first = lib.folder(lib.path)
+                await lib.scan(scan_first)
 
-            self.assertEqual(len(lib.books), 2)
-            self.assertEqual(len(lib.docs), 1)
+                self.assertEqual(len(lib.books), 2)
+                self.assertEqual(len(lib.docs), 1)
 
-            archive_key = next(
-                k for k, b in lib.books.items() if b.kind == "archive"
-            )
-            archive_book = lib.books[archive_key]
-            self.assertEqual(archive_book.files, ["1.jpg", "2.jpg", "10.jpg"])
-            self.assertEqual(lib.parsed[archive_key]["lang"], "日本語")
-            img = lib.read_page_response(archive_book, 3)
-            self.assertEqual(img.content_type, "image/jpeg")
+                archive_key = next(
+                    k for k, b in lib.books.items() if b.kind == "archive"
+                )
+                archive_book = lib.books[archive_key]
+                self.assertEqual(archive_book.files, ["1.jpg", "2.jpg", "10.jpg"])
+                self.assertEqual(lib.parsed[archive_key]["lang"], "日本語")
+                img = lib.read_page_response(archive_book, 3)
+                self.assertEqual(img.content_type, "image/jpeg")
 
-            doc_path = next(iter(lib.docs.values()))
-            old = backend.read_bytes(doc_path, 1024 * 1024)
-            bak = backend.commit_bytes(doc_path, old, "已修改".encode("utf-8"), 1024 * 1024)
-            self.assertTrue(bak.endswith(".bak"))
-            self.assertEqual((root / "note.txt").read_text(encoding="utf-8"), "已修改")
-            self.assertEqual((root / bak).read_text(encoding="utf-8"), "初始内容")
+                doc_path = next(iter(lib.docs.values()))
+                old = backend.read_bytes(doc_path, 1024 * 1024)
+                bak = backend.commit_bytes(doc_path, old, "已修改".encode("utf-8"), 1024 * 1024)
+                self.assertTrue(bak.endswith(".bak"))
+                self.assertEqual((root / "note.txt").read_text(encoding="utf-8"), "已修改")
+                self.assertEqual((root / bak).read_text(encoding="utf-8"), "初始内容")
 
-            backups = backend.list_backups(doc_path)
-            self.assertEqual(len(backups), 1)
-            self.assertEqual(backups[0]["name"], bak)
-            backend.delete_file(backend.join(backend.dirname(doc_path), bak))
-            self.assertEqual(backend.list_backups(doc_path), [])
+                backups = backend.list_backups(doc_path)
+                self.assertEqual(len(backups), 1)
+                self.assertEqual(backups[0]["name"], bak)
+                backend.delete_file(backend.join(backend.dirname(doc_path), bak))
+                self.assertEqual(backend.list_backups(doc_path), [])
 
-            # Traversal blocked
-            with self.assertRaises(ValueError):
-                backend.join(backend.root_path, "../escape")
+                # Traversal blocked
+                with self.assertRaises(ValueError):
+                    backend.join(backend.root_path, "../escape")
+            finally:
+                lib.disconnect()
 
 
 class TestWebDAVBackend(unittest.IsolatedAsyncioTestCase):
@@ -163,32 +166,35 @@ class TestWebDAVBackend(unittest.IsolatedAsyncioTestCase):
     async def test_webdav_scan_read_and_commit(self) -> None:
         backend = WebDAVBackend(self.base_url, "user", "pass", verify_tls=False)
         lib = Library(backend)
-        first = await asyncio.to_thread(lib.folder, lib.path)
-        await lib.scan(first)
+        try:
+            first = await asyncio.to_thread(lib.folder, lib.path)
+            await lib.scan(first)
 
-        self.assertEqual(len(lib.books), 1)
-        self.assertEqual(len(lib.docs), 1)
-        book_key, book_entry = next(iter(lib.books.items()))
-        self.assertEqual(lib.parsed[book_key]["lang"], "English")
+            self.assertEqual(len(lib.books), 1)
+            self.assertEqual(len(lib.docs), 1)
+            book_key, book_entry = next(iter(lib.books.items()))
+            self.assertEqual(lib.parsed[book_key]["lang"], "English")
 
-        resp = await asyncio.to_thread(lib.read_page_response, book_entry, 1)
-        self.assertEqual(resp.content_type, "image/jpeg")
+            resp = await asyncio.to_thread(lib.read_page_response, book_entry, 1)
+            self.assertEqual(resp.content_type, "image/jpeg")
 
-        doc_path = next(iter(lib.docs.values()))
-        old = await asyncio.to_thread(backend.read_bytes, doc_path, 1024 * 1024)
-        self.assertEqual(old, b"dav-hello")
-        bak_name = await asyncio.to_thread(
-            backend.commit_bytes, doc_path, old, b"dav-updated", 1024 * 1024
-        )
-        self.assertEqual(self.files["/comics/hello.txt"], b"dav-updated")
-        self.assertEqual(self.files["/comics/" + bak_name], b"dav-hello")
+            doc_path = next(iter(lib.docs.values()))
+            old = await asyncio.to_thread(backend.read_bytes, doc_path, 1024 * 1024)
+            self.assertEqual(old, b"dav-hello")
+            bak_name = await asyncio.to_thread(
+                backend.commit_bytes, doc_path, old, b"dav-updated", 1024 * 1024
+            )
+            self.assertEqual(self.files["/comics/hello.txt"], b"dav-updated")
+            self.assertEqual(self.files["/comics/" + bak_name], b"dav-hello")
 
-        backups = await asyncio.to_thread(backend.list_backups, doc_path)
-        self.assertEqual(len(backups), 1)
-        self.assertEqual(backups[0]["name"], bak_name)
-        bak_url = backend.join(backend.dirname(doc_path), bak_name)
-        await asyncio.to_thread(backend.delete_file, bak_url)
-        self.assertEqual(await asyncio.to_thread(backend.list_backups, doc_path), [])
+            backups = await asyncio.to_thread(backend.list_backups, doc_path)
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0]["name"], bak_name)
+            bak_url = backend.join(backend.dirname(doc_path), bak_name)
+            await asyncio.to_thread(backend.delete_file, bak_url)
+            self.assertEqual(await asyncio.to_thread(backend.list_backups, doc_path), [])
+        finally:
+            lib.disconnect()
 
 
 if __name__ == "__main__":

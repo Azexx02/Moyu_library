@@ -20,9 +20,8 @@
         <path fill="#fff9ee" d="M7 9l11 3v20L7 29zm14 3 12-3v9l-12 3zm0 12 12-3v8l-12 3z"/>
       </svg>墨屿</b>
     <small>私人书房</small>
-    <span id="state">未登录</span>
+    <span id="headSpaceBadge" class="spacePill" hidden>独立空间</span>
     <button id="theme">☾ 夜间</button>
-    <button hidden id="disconnect">切换书库</button>
     <button id="profile" hidden>账号与书库</button>
   </header>
 
@@ -77,72 +76,97 @@
     </form>
 
     <form id="login" hidden>
-      <div class="kicker" id="protoKicker">NAS &nbsp; / &nbsp; SMB</div>
+      <div class="kicker" id="protoKicker">MOYU &nbsp; / &nbsp; LIBRARY</div>
       <h1>选择或连接书库</h1>
-      <p id="protoHint">点击上方书库直接进入，或在下方手动连接新的 SMB / 本地目录 / WebDAV。</p>
-      <div id="spaceBanner" class="spaceBanner" hidden>当前位于独立空间：可访问个人私密书库及全部常规书库。</div>
+      <p id="loginLead">点击下方书库直接进入，或手动连接新的存储源。</p>
+      <div id="spaceBanner" class="spaceBanner" hidden>当前位于独立空间：可访问独立空间内容及全部普通书库。</div>
       <div id="quickLibs" hidden></div>
-      <div id="protoTabs" role="tablist" aria-label="存储协议">
-        <button type="button" data-proto="smb" class="selected">SMB 共享</button>
-        <button type="button" data-proto="local">本地目录</button>
-        <button type="button" data-proto="webdav">WebDAV</button>
-      </div>
-      <div id="savedBox" hidden>
-        <select id="saved" aria-label="历史连接"></select>
-        <button id="forget" type="button">删除记录</button>
-      </div>
-      <div id="localRoots" hidden></div>
-      <div id="localTools" hidden>
-        <button type="button" id="browseLocalBtn">浏览子目录</button>
-        <button type="button" id="mkdirLocalBtn" hidden>＋ 新建目录</button>
-      </div>
-      <div id="localBrowser" hidden></div>
-      <label id="pathLabel">共享路径<input id="path" required spellcheck="false" placeholder="\\192.168.1.100\共享目录\漫画"></label>
-      <label id="userLabel">用户名<input id="user" autocomplete="username" placeholder="输入账号"></label>
-      <label id="pwLabel">密码<span class="pass"><input id="pw" type="password" autocomplete="current-password" placeholder="输入账号密码"><button type="button" id="eye">显示</button></span></label>
-      <div class="checks">
-        <label class="check"><input type="checkbox" id="remember" checked>记住连接</label>
-        <label class="check" id="savepwLabel"><input type="checkbox" id="savepw">记住密码</label>
-        <label class="check" id="saveLibWrap"><input type="checkbox" id="saveLib">保存为书库</label>
-        <label class="check" id="connectPrivateWrap" hidden><input type="checkbox" id="connectPrivate">以私密模式进入</label>
-      </div>
-      <input id="saveLibName" hidden placeholder="书库显示名称（可选，如：我的漫画）" maxlength="40">
       <div id="msg" role="alert"></div>
-      <button class="primary" id="submit">进入此书库 <span>→</span></button>
-      <small>远程密码按账号加密保存，可随时删除记录</small>
+      <button type="button" id="manualToggle" class="manualToggle" hidden>＋ 手动连接其他存储（SMB / 本地 / WebDAV）</button>
+      <div id="manualConnectPanel">
+        <div id="protoTabs" role="tablist" aria-label="存储协议">
+          <button type="button" data-proto="smb" class="selected">SMB 共享</button>
+          <button type="button" data-proto="local">本地目录</button>
+          <button type="button" data-proto="webdav">WebDAV</button>
+        </div>
+        <p id="protoHint" class="protoHint"></p>
+        <div id="savedBox" hidden>
+          <select id="saved" aria-label="历史连接"></select>
+          <button id="forget" type="button">删除记录</button>
+        </div>
+        <div id="localRoots" hidden></div>
+        <div id="localTools" hidden>
+          <button type="button" id="browseLocalBtn">浏览子目录</button>
+          <button type="button" id="mkdirLocalBtn" hidden>＋ 新建目录</button>
+        </div>
+        <div id="localBrowser" hidden></div>
+        <label id="pathLabel">共享路径<input id="path" required spellcheck="false" placeholder="\\192.168.1.100\共享目录\漫画"></label>
+        <label id="userLabel">用户名<input id="user" autocomplete="username" placeholder="输入账号"></label>
+        <label id="pwLabel">密码<span class="pass"><input id="pw" type="password" autocomplete="current-password" placeholder="输入账号密码"><button type="button" id="eye">显示</button></span></label>
+        <div class="checks">
+          <label class="check"><input type="checkbox" id="remember" checked>记住连接</label>
+          <label class="check" id="savepwLabel"><input type="checkbox" id="savepw">记住密码</label>
+          <label class="check" id="saveLibWrap"><input type="checkbox" id="saveLib">保存为书库</label>
+        </div>
+        <input id="saveLibName" hidden placeholder="书库显示名称（可选，如：NAS 漫画）" maxlength="40">
+        <select id="saveLibScope" hidden aria-label="书库归属">
+          <option value="personal">个人书库（仅自己）</option>
+          <option value="public">共享书库（给其他用户）</option>
+        </select>
+        <label class="check" id="saveLibPrivateWrap" hidden><input type="checkbox" id="saveLibPrivate">归入独立空间（普通登录完全隐藏）</label>
+        <button class="primary" id="submit">进入此书库 <span>→</span></button>
+        <small>远程密码按账号加密保存，可随时删除记录</small>
+      </div>
     </form>
   </main>
 
   <section id="library" hidden>
     <div id="browse">
       <aside id="rail">
-        <div id="libSwitchArea" hidden>
+        <div id="spaceSwitchArea" hidden>
+          <div class="railTitle">显示范围</div>
+          <div class="spaceToggle" role="group" aria-label="显示范围">
+            <button type="button" id="spaceAllBtn" class="selected">全部</button>
+            <button type="button" id="spacePrivBtn">仅独立空间</button>
+          </div>
+        </div>
+        <div id="libSwitchArea">
           <div class="railTitle">书库<button type="button" id="openLibSettings">＋ 管理</button></div>
           <div id="libSwitchList"></div>
         </div>
-        <div class="railTitle">内容分类</div>
-        <div id="sections">
-          <button data-section="0">漫画</button>
-          <button data-section="1">PDF</button>
-          <button data-section="2">Word</button>
-          <button data-section="3">TXT / MD</button>
-          <button data-section="4">EPUB</button>
-        </div>
         <div id="shelfArea">
-          <div class="railTitle" title="仅用于整理当前书库中的漫画分组，不改动磁盘目录">漫画书架<button id="newShelf" aria-label="新建书架">＋ 新建</button></div>
+          <div class="railTitle" title="跨格式整理漫画与文档，不改动磁盘目录">书架<button id="newShelf" aria-label="新建书架">＋ 新建</button></div>
           <div id="shelfList"></div>
         </div>
       </aside>
       <div class="mainList">
-        <div class="heading">
-          <h1 id="sectionName">漫画</h1>
-          <span id="quantity"></span>
-          <button id="uploadBtn" hidden>↑ 上传</button>
-          <input type="file" id="uploadInput" hidden>
-          <button id="batchToggle">批量整理</button>
-          <button id="manageShelf" hidden>管理书架</button>
-          <button id="refresh">↻ 刷新</button>
+        <div class="libraryHero" id="libHero">
+          <div class="heading">
+            <h1 id="sectionName">全部书库</h1>
+            <span id="quantity"></span>
+            <button id="uploadBtn" hidden>↑ 上传</button>
+            <input type="file" id="uploadInput" hidden>
+            <div id="viewToggle" class="viewToggle" role="group" aria-label="视图切换">
+              <button type="button" id="viewGridBtn" class="selected" title="封面网格视图">⊞ 网格</button>
+              <button type="button" id="viewListBtn" title="详细列表视图">☰ 列表</button>
+            </div>
+            <button id="batchToggle">批量整理</button>
+            <button id="manageShelf" hidden>管理书架</button>
+            <button id="refresh">↻ 刷新</button>
+          </div>
+          <div class="heroFilters">
+            <div id="sections" class="formatPills" role="tablist" aria-label="内容格式">
+              <button type="button" data-section="-1">全部</button>
+              <button type="button" data-section="0">漫画</button>
+              <button type="button" data-section="1">PDF</button>
+              <button type="button" data-section="4">EPUB</button>
+              <button type="button" data-section="2">Word</button>
+              <button type="button" data-section="3">文本</button>
+            </div>
+            <div id="heroStats" class="heroStats"></div>
+          </div>
         </div>
+        <div id="sourceFaultBanner" class="faultBanner" hidden></div>
         <div id="continueBar" hidden>
           <div class="railTitle">继续阅读</div>
           <div id="continueList"></div>
@@ -155,8 +179,8 @@
           <button type="button" id="batchTags">追加标签</button>
           <button type="button" id="batchFav">收藏</button>
           <button type="button" id="batchAutoMeta">自动识别</button>
-          <button type="button" id="batchPrivate" hidden>归入独立空间</button>
-          <button type="button" id="batchUnprivate" hidden>移出独立空间</button>
+          <button type="button" id="batchPrivate" hidden>移入独立空间</button>
+          <button type="button" id="batchUnprivate" hidden>移回普通空间</button>
         </div>
         <div class="controls">
           <input type="search" id="search" placeholder="搜索标题、作者、语言、编号或标签" aria-label="搜索">
@@ -179,7 +203,7 @@
         <button id="toList">‹ 返回列表</button>
         <button id="organize">编辑资料与书架</button>
       </div>
-      <div class="synopsis">
+      <div class="detailCard synopsis">
         <button class="jacket" id="bigCover" aria-label="开始阅读"><img id="detailCover" alt="漫画封面"></button>
         <div>
           <h1 id="detailTitle"></h1>
@@ -189,15 +213,17 @@
           <div class="detailActions">
             <button class="primary" id="resumeBook">开始阅读</button>
             <button type="button" id="favDetailBtn" class="favBtn" aria-label="收藏">☆ 收藏</button>
-            <button type="button" id="privDetailBtn" class="favBtn" hidden>归入独立空间</button>
+            <button type="button" id="privDetailBtn" class="favBtn" hidden>移入独立空间</button>
           </div>
         </div>
       </div>
-      <div class="heading">
-        <h2>页面预览</h2>
-        <button id="expand">全屏预览 ⛶</button>
+      <div class="detailCard previewCard">
+        <div class="heading">
+          <h2>页面预览</h2>
+          <button id="expand">全屏预览 ⛶</button>
+        </div>
+        <div id="strip" class="mosaic"></div>
       </div>
-      <div id="strip" class="mosaic"></div>
     </section>
   </section>
 
@@ -222,7 +248,8 @@
       <label>标签<input id="labels" placeholder="使用逗号分隔，例如 日常，短篇"></label>
       <label>放入书架<select id="destination"></select></label>
       <input id="inlineShelf" placeholder="输入新书架名" maxlength="32" hidden>
-      <label class="check" id="metaPrivateWrap" hidden><input type="checkbox" id="metaPrivate">归入独立空间（普通空间完全隐藏）</label>
+      <label class="check" id="metaPrivateWrap" hidden><input type="checkbox" id="metaPrivate">移入独立空间（普通密码登录时完全隐藏）</label>
+      <p id="metaPrivateFixed" class="metaHint" hidden>此书库已设为「仅独立空间可见」，库内所有内容默认隐藏。</p>
       <p class="warn" id="metaError"></p>
       <div class="bar">
         <button type="button" id="cancelMeta">取消</button>
@@ -322,206 +349,443 @@
   </dialog>
 
   <dialog id="settings">
-    <div class="bar settingsHead">
-      <h2 id="who"></h2>
-      <span id="whoSpaceBadge" class="spacePill" hidden>独立空间</span>
-      <button id="dismiss">关闭</button>
-    </div>
-
-    <div id="settingsTabs" role="tablist" aria-label="管理中心分页">
-      <button type="button" data-tab="mylibs" class="selected">我的书库</button>
-      <button type="button" data-tab="security">账号与安全</button>
-      <button type="button" data-tab="backup">数据备份</button>
-      <button type="button" data-tab="admin-libs" class="adminTab" hidden>书库与目录</button>
-      <button type="button" data-tab="admin-users" class="adminTab" hidden>用户管理</button>
-      <button type="button" data-tab="admin-system" class="adminTab" hidden>翻译与日志</button>
-    </div>
-
-    <div class="settingsBody">
-      <section class="tabPanel" data-panel="mylibs" id="myLibsArea">
-        <div class="settingsCard">
-          <h3>已保存的书库</h3>
-          <small>点击「进入」可直接切换书库，无需断开重连。</small>
-          <div id="myLibsList"></div>
-        </div>
-        <div class="settingsCard">
-          <h3>添加个人书库</h3>
-          <form id="myLibForm" class="compactForm">
-            <input id="myLibName" required placeholder="书库名称（如：我的书库 / NAS 漫画）" maxlength="40">
-            <select id="myLibProto">
-              <option value="local">本地目录</option>
-              <option value="smb">SMB 共享</option>
-              <option value="webdav">WebDAV</option>
-            </select>
-            <input id="myLibPath" required placeholder="路径或地址" maxlength="500" spellcheck="false">
-            <input id="myLibUser" placeholder="用户名（可选）" maxlength="120" autocomplete="off">
-            <input id="myLibPw" type="password" placeholder="密码（可选，加密保存）" autocomplete="new-password">
-            <label class="check" id="myLibPrivateWrap" hidden><input type="checkbox" id="myLibPrivate">设为私密书库</label>
-            <button type="submit">添加书库</button>
-          </form>
-        </div>
-      </section>
-
-      <section class="tabPanel" data-panel="security" hidden>
-        <div class="settingsCard">
-          <form id="change">
-            <h3>修改访问密码</h3>
-            <input id="old" type="password" autocomplete="current-password" required placeholder="当前访问密码">
-            <input id="fresh" type="password" autocomplete="new-password" required placeholder="新密码" maxlength="256">
-            <button>保存新密码</button>
-          </form>
-        </div>
-        <div class="settingsCard">
-          <form id="privatePassForm">
-            <h3>独立空间密码</h3>
-            <small>在登录页输入该密码可解锁个人独立空间，与普通密码相互独立且互不显示。</small>
-            <input id="privNormalPw" type="password" autocomplete="current-password" required placeholder="当前普通登录密码" maxlength="256">
-            <input id="privNewPw" type="password" autocomplete="new-password" placeholder="新独立密码（1–256 字符）" maxlength="256">
-            <div class="bar formActions">
-              <button type="button" id="clearPrivPw" class="dangerBtn" hidden>清除独立密码</button>
-              <button type="submit">保存独立密码</button>
+    <div class="settingsShell">
+      <aside class="settingsSidebar">
+        <div class="settingsIdentity">
+          <div id="whoAvatar" class="avatarBadge" aria-hidden="true">A</div>
+          <div class="identityText">
+            <strong id="who"></strong>
+            <div class="identityMeta">
+              <span id="whoRole"></span>
+              <span id="whoSpaceBadge" class="spacePill" hidden>独立空间</span>
             </div>
-          </form>
-        </div>
-        <div class="settingsCard" id="sessionsArea">
-          <h3>在线会话</h3>
-          <div id="sessionsList"></div>
-        </div>
-      </section>
-
-      <section class="tabPanel" data-panel="backup" id="dataBackupArea" hidden>
-        <div class="settingsCard">
-          <h3>个人数据备份</h3>
-          <small>导出或恢复你的漫画书架、标签、书签与阅读进度。</small>
-          <label class="check" id="exportPrivateWrap" hidden><input type="checkbox" id="exportPrivate">同时导出私密书库配置与阅读记录</label>
-          <div class="bar formActions">
-            <button type="button" id="exportProfile">导出 JSON</button>
-            <button type="button" id="importProfile">导入 JSON</button>
-            <input type="file" id="importInput" accept=".json,application/json" hidden>
           </div>
         </div>
-      </section>
 
-      <div id="adminarea" hidden>
-        <section class="tabPanel" data-panel="admin-libs" id="adminLibsArea" hidden>
-          <div class="settingsCard">
-            <h3>已登记的书库与目录</h3>
-            <small>尚未挂载的本地目录会显示「待挂载」及 Docker 映射提示行。</small>
-            <div id="adminLibsList"></div>
-          </div>
-          <div class="settingsCard">
-            <h3>登记新书库</h3>
-            <form id="adminLibForm" class="compactForm">
-              <input id="admLibName" required placeholder="书库名称（如：公共漫画 / 张三书库）" maxlength="40">
-              <select id="admLibProto">
-                <option value="local">本地目录</option>
-                <option value="smb">SMB 共享</option>
-                <option value="webdav">WebDAV</option>
-              </select>
-              <input id="admLibPath" required placeholder="容器路径（如 /library/alice）或 SMB/WebDAV 地址" maxlength="500" spellcheck="false">
-              <input id="admLibOwner" placeholder="所属账号（留空表示公共共享）" maxlength="40" autocomplete="off">
-              <input id="admLibAllowed" placeholder="公共授权用户（留空或 * 表示全员，逗号分隔）" maxlength="500" autocomplete="off">
-              <input id="admLibUser" placeholder="SMB/WebDAV 用户名（可选）" maxlength="120" autocomplete="off">
-              <input id="admLibPw" type="password" placeholder="SMB/WebDAV 密码（可选，服务端加密保存）" autocomplete="new-password">
-              <label class="check" id="admLibCreateDirWrap"><input type="checkbox" id="admLibCreateDir" checked>若为本地目录且不存在，同时在容器内创建</label>
-              <button type="submit">登记书库</button>
-            </form>
-          </div>
-        </section>
+        <nav id="settingsTabs" role="tablist" aria-label="管理中心分页">
+          <div class="settingsNavGroup">个人与书库</div>
+          <button type="button" data-tab="libs" class="selected">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5V5a2 2 0 0 1 2-2h4v18H6a2 2 0 0 1-2-1.5Z"/><path d="M10 3h4v18h-4z"/><path d="m14 5 5.2-1.2a1 1 0 0 1 1.2.8L22 19a1 1 0 0 1-.8 1.2L14 21"/></svg>
+            <span>书库管理</span>
+          </button>
+          <button type="button" data-tab="account">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/></svg>
+            <span>账号与数据</span>
+          </button>
 
-        <section class="tabPanel" data-panel="admin-users" hidden>
-          <div class="settingsCard">
-            <h3>已有账号</h3>
-            <div id="people"></div>
+          <div class="settingsNavGroup adminTab" hidden>系统管理</div>
+          <button type="button" data-tab="admin-users" class="adminTab" hidden>
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            <span>用户管理</span>
+          </button>
+          <button type="button" data-tab="admin-net" class="adminTab" hidden>
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span>网络与安全</span>
+          </button>
+          <button type="button" data-tab="admin-system" class="adminTab" hidden>
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>
+            <span>翻译与日志</span>
+          </button>
+        </nav>
+
+        <div class="settingsSideFoot">
+          <button type="button" id="signout" class="signoutBtn">退出登录</button>
+        </div>
+      </aside>
+
+      <div class="settingsStage">
+        <div class="settingsTopBar">
+          <div class="settingsTopText">
+            <h2 id="settingsPageTitle">书库管理</h2>
+            <p id="settingsPageDesc"></p>
           </div>
-          <div class="settingsCard">
-            <h3>创建账号 / 重置密码</h3>
-            <form id="newuser">
-              <input id="nickname" required placeholder="新账号" autocomplete="off" maxlength="40">
-              <input type="password" id="initial" autocomplete="new-password" required placeholder="初始密码" maxlength="256">
-              <input id="userRoots" placeholder="可选：限定本地目录（留空按默认策略，默认禁止本地访问）" maxlength="500">
-              <label class="check" id="allowWrap"><input type="checkbox" id="allow">允许编辑并同步文件</label>
-              <div id="homePathWrap" class="bar">
-                <input id="userHomePath" placeholder="默认书库目录（自动填 /library/&lt;用户名&gt;，可改或清空）" maxlength="500" spellcheck="false">
-                <button type="button" id="clearUserHome">清空</button>
+          <button type="button" id="dismiss" class="iconCloseBtn" aria-label="关闭">✕</button>
+        </div>
+        <div class="warn settingsNotice" id="notice" role="status"></div>
+
+        <div class="settingsBody">
+          <section class="tabPanel" data-panel="libs" id="libsArea">
+            <div class="settingsCard">
+              <div class="cardTitleRow">
+                <div>
+                  <h3>已配置的书库</h3>
+                  <small id="libsSubtitle">点击「进入」可直接切换书库，无需断开重连。</small>
+                </div>
               </div>
-              <div class="bar formActions">
-                <button type="button" id="cancelReset" hidden>取消重置</button>
-                <button id="userSubmit">创建普通账号</button>
+              <div id="libsList"></div>
+            </div>
+            <div class="settingsCard">
+              <div class="cardTitleRow">
+                <div>
+                  <h3>新建书库 / 添加存储源</h3>
+                  <small>一个书库可挂接多个存储源（本地目录、SMB、WebDAV 均可混挂）；某条源故障时其余源仍可正常阅读。</small>
+                </div>
               </div>
-            </form>
-          </div>
-        </section>
+              <form id="libForm">
+                <label>操作方式
+                  <select id="libTarget">
+                    <option value="__new__">＋ 新建逻辑书库</option>
+                  </select>
+                </label>
+                <div id="libNewFields">
+                  <div class="formGrid2">
+                    <label>书库名称
+                      <input id="libName" required placeholder="例如 漫画库 / 轻小说 / 家庭共享" maxlength="40">
+                    </label>
+                    <label>书库归属
+                      <select id="libScope">
+                        <option value="personal">个人书库（仅自己）</option>
+                        <option value="public">共享书库（给其他用户）</option>
+                      </select>
+                    </label>
+                  </div>
+                  <label id="libAllowedWrap" hidden>可访问的用户名（留空或 * 表示全员）
+                    <input id="libAllowed" placeholder="例如 alice, bob" maxlength="500" autocomplete="off">
+                  </label>
+                  <label class="switchRow" id="libPrivateWrap">
+                    <span class="switchCopy">
+                      <strong>归入独立空间</strong>
+                      <small>普通密码登录时完全隐藏，仅独立空间可见（共享书库不可开启）</small>
+                    </span>
+                    <input type="checkbox" id="libPrivate" class="switchInput">
+                  </label>
+                </div>
+                <div class="formGrid2">
+                  <label>存储方式
+                    <select id="libProto">
+                      <option value="local">本地目录</option>
+                      <option value="smb">SMB 共享</option>
+                      <option value="webdav">WebDAV</option>
+                    </select>
+                  </label>
+                  <label>路径或地址
+                    <span class="inputWithBtn">
+                      <input id="libPath" required placeholder="本地目录路径或 SMB / WebDAV 地址" maxlength="500" spellcheck="false">
+                      <button type="button" id="libBrowseBtn" hidden>浏览</button>
+                    </span>
+                  </label>
+                </div>
+                <div id="libLocalBrowser" hidden></div>
+                <div id="libAuthRow" class="formGrid2" hidden>
+                  <label>用户名（可选）
+                    <input id="libUser" placeholder="账号" maxlength="120" autocomplete="off">
+                  </label>
+                  <label>密码（可选，加密保存）
+                    <input id="libPw" type="password" placeholder="密码" autocomplete="new-password">
+                  </label>
+                </div>
+                <div class="bar formActions">
+                  <button type="submit" id="libSubmitBtn" class="primary">创建书库</button>
+                </div>
+              </form>
+            </div>
+          </section>
 
-        <section class="tabPanel" data-panel="admin-system" hidden>
-          <div class="settingsCard">
-            <h3>漫画内嵌翻译设置</h3>
-            <form id="translateForm">
-              <label>翻译引擎
-                <select id="trEngine">
-                  <option value="ocr_mt">本地 OCR + 机翻 API（推荐，无风控）</option>
-                  <option value="manga_translator">manga-image-translator 服务（原位嵌字）</option>
-                  <option value="vision_llm">视觉大模型 Vision LLM（备选）</option>
-                </select>
+          <section class="tabPanel" data-panel="account" hidden>
+            <div class="settingsCard">
+              <form id="change">
+                <div class="cardTitleRow">
+                  <div>
+                    <h3>修改访问密码</h3>
+                    <small>修改当前登录模式对应的访问密码（1–256 字符）。</small>
+                  </div>
+                </div>
+                <div class="formGrid2">
+                  <label>当前访问密码
+                    <input id="old" type="password" autocomplete="current-password" required placeholder="输入当前密码">
+                  </label>
+                  <label>新密码
+                    <input id="fresh" type="password" autocomplete="new-password" required placeholder="1–256 字符" maxlength="256">
+                  </label>
+                </div>
+                <div class="bar formActions">
+                  <button type="submit" class="primary">保存新密码</button>
+                </div>
+              </form>
+            </div>
+            <div class="settingsCard">
+              <form id="privatePassForm">
+                <div class="cardTitleRow">
+                  <div>
+                    <h3>独立空间密码</h3>
+                    <small>在登录页输入该密码可解锁并浏览独立空间（同时可查看普通书库）；设置后，在普通登录下也可以把书库或单本作品单向移入独立空间。</small>
+                  </div>
+                </div>
+                <div class="formGrid2">
+                  <label>当前普通登录密码
+                    <input id="privNormalPw" type="password" autocomplete="current-password" required placeholder="验证普通密码" maxlength="256">
+                  </label>
+                  <label>新独立空间密码
+                    <input id="privNewPw" type="password" autocomplete="new-password" placeholder="1–256 字符" maxlength="256">
+                  </label>
+                </div>
+                <div class="bar formActions">
+                  <button type="button" id="clearPrivPw" class="dangerBtn" hidden>清除独立密码</button>
+                  <button type="submit" class="primary">保存独立密码</button>
+                </div>
+              </form>
+            </div>
+            <div class="settingsCard" id="dataBackupArea">
+              <div class="cardTitleRow">
+                <div>
+                  <h3>个人数据备份</h3>
+                  <small>导出或恢复你的书架、资料、收藏、书签与阅读进度。</small>
+                </div>
+              </div>
+              <label class="switchRow" id="exportPrivateWrap" hidden>
+                <span class="switchCopy">
+                  <strong>同时导出独立空间数据</strong>
+                  <small>包含独立空间书库清单、书架及阅读记录</small>
+                </span>
+                <input type="checkbox" id="exportPrivate" class="switchInput">
               </label>
-
-              <div id="trOcrMtFields">
-                <label>OCR 语言包
-                  <select id="trOcrLang">
-                    <option value="jpn+jpn_vert+eng">日文（横+竖排）+ 英文</option>
-                    <option value="jpn_vert+jpn">日文（竖排优先）</option>
-                    <option value="kor+eng">韩文 + 英文</option>
-                    <option value="eng">英文</option>
-                    <option value="chi_sim+chi_tra+eng">中文（简+繁）+ 英文</option>
-                  </select>
-                </label>
-                <label>机翻提供方
-                  <select id="trMtProvider">
-                    <option value="deeplx">DeepLX（自建）</option>
-                    <option value="deepl">DeepL 官方 API</option>
-                    <option value="libretranslate">LibreTranslate（完全本地离线）</option>
-                    <option value="baidu">百度翻译 API</option>
-                    <option value="google">Google 机翻（免 Key）</option>
-                    <option value="openai_text">本地纯文本 LLM（SakuraLLM / Ollama）</option>
-                  </select>
-                </label>
-                <label>机翻 API 地址<input id="trMtBase" type="url" placeholder="例如 http://192.168.1.100:1188/translate" maxlength="300"></label>
-                <label id="trMtAppWrap" hidden>百度 App ID<input id="trMtAppId" placeholder="填写百度翻译 App ID" maxlength="128"></label>
-                <label id="trMtKeyWrap">机翻 API Key<input id="trMtKey" type="password" autocomplete="off" placeholder="留空则保持已有密钥（无密钥可不填）" maxlength="512"></label>
-              </div>
-
-              <div id="trMangaFields" hidden>
-                <label>manga-image-translator HTTP 地址<input id="trMangaBase" type="url" placeholder="例如 http://192.168.1.100:5003" maxlength="300"></label>
-              </div>
-
-              <div id="trLlmFields" hidden>
-                <small id="trLlmHint">提示：视觉大模型可能因审查策略拒答或延迟较高，仅推荐作为备选。</small>
-                <label>OpenAI 兼容 API 地址<input id="trBase" type="url" placeholder="https://api.openai.com/v1" maxlength="300"></label>
-                <label>API Key<input id="trKey" type="password" autocomplete="off" placeholder="留空则保持已有密钥" maxlength="512"></label>
-                <label>模型名称<input id="trModel" placeholder="gpt-4o-mini / sakura-14b-qwen2.5" maxlength="100"></label>
-              </div>
-
-              <label>目标语言<input id="trLang" placeholder="简体中文" maxlength="32"></label>
               <div class="bar formActions">
-                <button type="button" id="clearTrMtKey" hidden>清除机翻 Key</button>
-                <button type="button" id="clearTrKey" hidden>清除 LLM Key</button>
-                <button>保存翻译设置</button>
+                <button type="button" id="exportProfile">导出 JSON</button>
+                <button type="button" id="importProfile">导入 JSON</button>
+                <input type="file" id="importInput" accept=".json,application/json" hidden>
               </div>
-              <small id="trState"></small>
-            </form>
-          </div>
+            </div>
+            <div class="settingsCard" id="sessionsArea">
+              <div class="cardTitleRow">
+                <div>
+                  <h3>在线会话</h3>
+                  <small>查看当前活跃设备，可随时注销其他设备登录。</small>
+                </div>
+              </div>
+              <div id="sessionsList"></div>
+            </div>
+          </section>
 
-          <div class="settingsCard">
-            <h3>安全审计日志</h3>
-            <div id="auditList"></div>
+          <div id="adminarea" hidden>
+            <section class="tabPanel" data-panel="admin-users" hidden>
+              <div class="settingsCard">
+                <div class="cardTitleRow">
+                  <div>
+                    <h3>已有账号</h3>
+                    <small>出于隐私保护，管理员无法查看其他用户的个人或独立空间书库，仅可整体管理或删除账号。</small>
+                  </div>
+                </div>
+                <div id="people"></div>
+              </div>
+              <div class="settingsCard">
+                <div class="cardTitleRow">
+                  <div>
+                    <h3>创建账号 / 重置密码</h3>
+                    <small>创建新账号时可同时建议并生成专属默认书库目录。</small>
+                  </div>
+                </div>
+                <form id="newuser">
+                  <div class="formGrid2">
+                    <label>账号
+                      <input id="nickname" required placeholder="例如 alice" autocomplete="off" maxlength="40">
+                    </label>
+                    <label>初始密码
+                      <input type="password" id="initial" autocomplete="new-password" required placeholder="1–256 字符" maxlength="256">
+                    </label>
+                  </div>
+                  <div id="homePathWrap">
+                    <label>默认书库目录（创建时自动生成）
+                      <span class="inputWithBtn">
+                        <input id="userHomePath" placeholder="如 /library/&lt;用户名&gt;/default 或本机物理目录（可改或清空）" maxlength="500" spellcheck="false">
+                        <button type="button" id="clearUserHome">清空</button>
+                      </span>
+                    </label>
+                  </div>
+                  <label class="switchRow" id="allowWrap">
+                    <span class="switchCopy">
+                      <strong>允许编辑并同步文件</strong>
+                      <small>开启后该账号可上传文件、编辑文本文档与管理备份</small>
+                    </span>
+                    <input type="checkbox" id="allow" class="switchInput">
+                  </label>
+                  <details id="userRootsAdv" class="advDetails">
+                    <summary>高级目录权限（可选）</summary>
+                    <label>限定可访问的本地目录（留空遵循默认禁止策略）
+                      <input id="userRoots" placeholder="例如 /library/alice 或 *（共享全部）" maxlength="500" spellcheck="false">
+                    </label>
+                  </details>
+                  <div class="bar formActions">
+                    <button type="button" id="cancelReset" hidden>取消重置</button>
+                    <button type="submit" id="userSubmit" class="primary">创建普通账号</button>
+                  </div>
+                </form>
+              </div>
+            </section>
+
+            <section class="tabPanel" data-panel="admin-net" hidden>
+              <div id="sysCfgInfo" class="sysInfoBanner"></div>
+              <form id="sysConfigForm">
+                <div class="settingsCard">
+                  <div class="cardTitleRow">
+                    <div>
+                      <h3>反向代理与会话安全</h3>
+                      <small>修改后立即生效并持久化至数据库，无需重启容器。</small>
+                    </div>
+                  </div>
+                  <label class="switchRow">
+                    <span class="switchCopy">
+                      <strong>信任反向代理请求头</strong>
+                      <small>解析 X-Forwarded-For / Proto / Host，部署在 Nginx / Caddy / Lucky 后请开启</small>
+                    </span>
+                    <input type="checkbox" id="sysTrustProxy" class="switchInput">
+                  </label>
+                  <div class="formGrid2">
+                    <label>Cookie Secure 策略
+                      <select id="sysCookieSecure">
+                        <option value="auto">自动（开启 TLS 或反代时启用）</option>
+                        <option value="true">始终开启（仅 HTTPS）</option>
+                        <option value="false">关闭（允许局域网 HTTP 登录）</option>
+                      </select>
+                    </label>
+                    <label>允许访问的 Host 白名单（留空不限）
+                      <input id="sysAllowedHosts" placeholder="例如 moyu.example.com, 192.168.1.10:8443" maxlength="500" spellcheck="false">
+                    </label>
+                  </div>
+                </div>
+
+                <div class="settingsCard">
+                  <div class="cardTitleRow">
+                    <div>
+                      <h3>网段白名单与 WebDAV 安全</h3>
+                      <small>内置防锁死校验：保存前会自动检查当前 IP 与域名是否仍被放行。</small>
+                    </div>
+                  </div>
+                  <label>允许访问的客户端网段（CIDR，逗号分隔）
+                    <input id="sysClientNets" required placeholder="10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8" maxlength="500" spellcheck="false">
+                  </label>
+                  <label>允许连接的 NAS / 存储网段（CIDR，逗号分隔）
+                    <input id="sysNasNets" required placeholder="10.0.0.0/8,172.16.0.0/12,192.168.0.0/16" maxlength="500" spellcheck="false">
+                  </label>
+                  <div class="switchList">
+                    <label class="switchRow">
+                      <span class="switchCopy">
+                        <strong>允许连接公网 WebDAV 地址</strong>
+                        <small>关闭时仅允许连接上方白名单内的内网存储地址</small>
+                      </span>
+                      <input type="checkbox" id="sysAllowPublicWebdav" class="switchInput">
+                    </label>
+                    <label class="switchRow">
+                      <span class="switchCopy">
+                        <strong>校验 WebDAV HTTPS 证书</strong>
+                        <small>连接自签名证书的局域网 HTTPS 服务时可关闭</small>
+                      </span>
+                      <input type="checkbox" id="sysWebdavVerifyTls" class="switchInput">
+                    </label>
+                  </div>
+                </div>
+
+                <div class="settingsCard">
+                  <div class="cardTitleRow">
+                    <div>
+                      <h3>本地目录默认策略与运行日志</h3>
+                      <small>控制新建普通用户的默认本地访问权限与服务端日志详略。</small>
+                    </div>
+                  </div>
+                  <div class="formGrid2">
+                    <label>新用户默认本地目录策略
+                      <input id="sysDefaultLocalRoots" placeholder="none（默认禁止） / *（全部） / 指定子路径" maxlength="500" spellcheck="false">
+                    </label>
+                    <label>运行日志级别
+                      <select id="sysLogLevel">
+                        <option value="DEBUG">DEBUG（详细排障）</option>
+                        <option value="INFO">INFO（默认）</option>
+                        <option value="WARNING">WARNING（仅警告与错误）</option>
+                        <option value="ERROR">ERROR（仅错误）</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="bar formActions">
+                  <button type="button" id="resetSysConfigBtn" class="dangerBtn">恢复环境变量默认</button>
+                  <button type="submit" class="primary">保存并立即生效</button>
+                </div>
+                <small id="sysCfgState"></small>
+              </form>
+            </section>
+
+            <section class="tabPanel" data-panel="admin-system" hidden>
+              <div class="settingsCard">
+                <div class="cardTitleRow">
+                  <div>
+                    <h3>漫画内嵌翻译设置</h3>
+                    <small>推荐使用本地 OCR + 机翻 API，响应稳定且无审查风控风险。</small>
+                  </div>
+                </div>
+                <form id="translateForm">
+                  <label>翻译引擎
+                    <select id="trEngine">
+                      <option value="ocr_mt">本地 OCR + 机翻 API（推荐，无风控）</option>
+                      <option value="manga_translator">manga-image-translator 服务（原位嵌字）</option>
+                      <option value="vision_llm">视觉大模型 Vision LLM（备选）</option>
+                    </select>
+                  </label>
+
+                  <div id="trOcrMtFields">
+                    <div class="formGrid2">
+                      <label>OCR 语言包
+                        <select id="trOcrLang">
+                          <option value="jpn+jpn_vert+eng">日文（横+竖排）+ 英文</option>
+                          <option value="jpn_vert+jpn">日文（竖排优先）</option>
+                          <option value="kor+eng">韩文 + 英文</option>
+                          <option value="eng">英文</option>
+                          <option value="chi_sim+chi_tra+eng">中文（简+繁）+ 英文</option>
+                        </select>
+                      </label>
+                      <label>机翻提供方
+                        <select id="trMtProvider">
+                          <option value="deeplx">DeepLX（自建）</option>
+                          <option value="deepl">DeepL 官方 API</option>
+                          <option value="libretranslate">LibreTranslate（完全本地离线）</option>
+                          <option value="baidu">百度翻译 API</option>
+                          <option value="google">Google 机翻（免 Key）</option>
+                          <option value="openai_text">本地纯文本 LLM（SakuraLLM / Ollama）</option>
+                        </select>
+                      </label>
+                    </div>
+                    <label>机翻 API 地址<input id="trMtBase" type="url" placeholder="例如 http://192.168.1.100:1188/translate" maxlength="300"></label>
+                    <div class="formGrid2">
+                      <label id="trMtAppWrap" hidden>百度 App ID<input id="trMtAppId" placeholder="填写百度翻译 App ID" maxlength="128"></label>
+                      <label id="trMtKeyWrap">机翻 API Key<input id="trMtKey" type="password" autocomplete="off" placeholder="留空则保持已有密钥（无密钥可不填）" maxlength="512"></label>
+                    </div>
+                  </div>
+
+                  <div id="trMangaFields" hidden>
+                    <label>manga-image-translator HTTP 地址<input id="trMangaBase" type="url" placeholder="例如 http://192.168.1.100:5003" maxlength="300"></label>
+                  </div>
+
+                  <div id="trLlmFields" hidden>
+                    <small id="trLlmHint">提示：视觉大模型可能因审查策略拒答或延迟较高，仅推荐作为备选。</small>
+                    <label>OpenAI 兼容 API 地址<input id="trBase" type="url" placeholder="https://api.openai.com/v1" maxlength="300"></label>
+                    <div class="formGrid2">
+                      <label>API Key<input id="trKey" type="password" autocomplete="off" placeholder="留空则保持已有密钥" maxlength="512"></label>
+                      <label>模型名称<input id="trModel" placeholder="gpt-4o-mini / sakura-14b-qwen2.5" maxlength="100"></label>
+                    </div>
+                  </div>
+
+                  <label>目标语言<input id="trLang" placeholder="简体中文" maxlength="32"></label>
+                  <div class="bar formActions">
+                    <button type="button" id="clearTrMtKey" hidden>清除机翻 Key</button>
+                    <button type="button" id="clearTrKey" hidden>清除 LLM Key</button>
+                    <button class="primary">保存翻译设置</button>
+                  </div>
+                  <small id="trState"></small>
+                </form>
+              </div>
+
+              <div class="settingsCard">
+                <div class="cardTitleRow">
+                  <div>
+                    <h3>安全审计日志</h3>
+                    <small>最近 40 条登录、权限变更与关键操作记录。</small>
+                  </div>
+                </div>
+                <div id="auditList"></div>
+              </div>
+            </section>
           </div>
-        </section>
+        </div>
       </div>
-    </div>
-
-    <div class="settingsFoot">
-      <p class="warn" id="notice"></p>
-      <button id="signout" class="primary">退出登录</button>
     </div>
   </dialog>
 
@@ -529,8 +793,10 @@
     <div class="bar">
       <button id="closeDoc">‹ 返回</button>
       <strong id="docName"></strong>
+      <button type="button" id="docFavBtn" class="favBtn" hidden>☆ 收藏</button>
+      <select id="docShelfSelect" aria-label="放入书架" hidden></select>
       <button id="mdMode" hidden>源码</button>
-      <button id="docPrivateBtn" hidden>归入独立空间</button>
+      <button id="docPrivateBtn" hidden>移入独立空间</button>
       <button id="docDownload" hidden>下载</button>
       <button id="docBackups" hidden>历史备份</button>
       <button id="wordMode" hidden>原版式</button>

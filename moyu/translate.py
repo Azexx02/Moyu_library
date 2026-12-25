@@ -7,6 +7,7 @@ import base64
 from collections import deque
 import hashlib
 import io
+import ipaddress
 import json
 import logging
 import re
@@ -48,9 +49,22 @@ def _validate_http_url(url: str, label: str = "API 地址") -> str:
     cleaned = url.strip()
     if not cleaned:
         return ""
+    if any(ord(ch) < 32 or ch.isspace() for ch in cleaned):
+        raise ValueError(f"{label}不能包含空格或控制字符。")
     parsed = urllib.parse.urlsplit(cleaned)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"{label}必须以 http:// 或 https:// 开头。")
+    if parsed.username or parsed.password:
+        raise ValueError(f"{label}不能包含内嵌账号密码。")
+    try:
+        ip = ipaddress.ip_address(parsed.hostname)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            raise ValueError(f"{label}不允许指向链路本地或特殊地址。")
+    except ValueError as exc:
+        if "不允许" in str(exc):
+            raise
     if len(cleaned) > 300:
         raise ValueError(f"{label}超出长度限制。")
     return cleaned

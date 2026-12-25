@@ -15,6 +15,7 @@ import secrets
 import socket
 import ssl
 import tempfile
+import threading
 import time
 import urllib.parse
 import zipfile
@@ -36,6 +37,24 @@ except ImportError:  # pragma: no cover - allows unit tests without smbprotocol
 _INVALID_SEGMENT_RE = re.compile(r'[:*?"<>|\x00-\x1f]')
 _DAV_NS = {"d": "DAV:"}
 _ARCHIVE_CACHE_SIZE = 4
+_LOCAL_ZIP_POOL_SIZE = 6
+
+
+def _validate_child_segment(child: str) -> str:
+    if (
+        not child
+        or child in (".", "..")
+        or "/" in child
+        or "\\" in child
+        or any(ord(ch) < 32 for ch in child)
+    ):
+        raise ValueError("无效的文件名。")
+    return child
+
+
+def _check_header_safe(val: str) -> None:
+    if any(ch in val for ch in ("\r", "\n", "\x00")):
+        raise ValueError("请求头包含非法控制字符。")
 
 
 @dataclass(frozen=True)
@@ -410,9 +429,12 @@ class SMBBackend(StorageBackend):
         }
         self._archive_cache: OrderedDict[str, bytes] = OrderedDict()
         self._spool_cache: OrderedDict[str, Path] = OrderedDict()
+        self._cache_lock = threading.Lock()
+        self._spool_refs: dict[Path, int] = {}
+        self._pending_unlink: set[Path] = set()
 
     def join(self, parent: str, child: str) -> str:
-        return ntpath.join(parent, child)
+        return ntpath.join(parent, _validate_child_segment(child))
 
     def dirname(self, path: str) -> str:
         return ntpath.dirname(path)
@@ -449,14 +471,17 @@ class SMBBackend(StorageBackend):
 
     @contextlib.contextmanager
     def open_archive(self, path: str, max_bytes: int) -> Iterator[zipfile.ZipFile]:
-        data = self._archive_cache.get(path)
+        with self._cache_lock:
+            data = self._archive_cache.get(path)
+            if data is not None:
+                self._archive_cache.move_to_end(path)
         if data is None:
             data = self.read_bytes(path, max_bytes)
-            self._archive_cache[path] = data
-            if len(self._archive_cache) > _ARCHIVE_CACHE_SIZE:
-                self._archive_cache.popitem(last=False)
-        else:
-            self._archive_cache.move_to_end(path)
+            with self._cache_lock:
+                self._archive_cache[path] = data
+                self._archive_cache.move_to_end(path)
+                if len(self._archive_cache) > _ARCHIVE_CACHE_SIZE:
+                    self._archive_cache.popitem(last=False)
         with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
             yield zf
 
@@ -497,14 +522,17 @@ class SMBBackend(StorageBackend):
     @contextlib.contextmanager
     def open_archive_handle(self, path: str, max_bytes: int) -> Iterator[ArchiveHandle]:
         if path.lower().endswith(ZIP_EXTS):
-            data = self._archive_cache.get(path)
+            with self._cache_lock:
+                data = self._archive_cache.get(path)
+                if data is not None:
+                    self._archive_cache.move_to_end(path)
             if data is None:
                 data = self.read_bytes(path, max_bytes)
-                self._archive_cache[path] = data
-                if len(self._archive_cache) > _ARCHIVE_CACHE_SIZE:
-                    self._archive_cache.popitem(last=False)
-            else:
-                self._archive_cache.move_to_end(path)
+                with self._cache_lock:
+                    self._archive_cache[path] = data
+                    self._archive_cache.move_to_end(path)
+                    if len(self._archive_cache) > _ARCHIVE_CACHE_SIZE:
+                        self._archive_cache.popitem(last=False)
             handle = open_bytes_zip(data)
             try:
                 yield handle
@@ -512,25 +540,44 @@ class SMBBackend(StorageBackend):
                 handle.close()
             return
 
-        spooled = self._spool_cache.get(path)
-        if spooled is None or not spooled.exists():
+        with self._cache_lock:
+            spooled = self._spool_cache.get(path)
+            if spooled is not None and spooled.exists():
+                self._spool_cache.move_to_end(path)
+                self._spool_refs[spooled] = self._spool_refs.get(spooled, 0) + 1
+            else:
+                spooled = None
+        if spooled is None:
             data = self.read_bytes(path, max_bytes)
             suffix = ntpath.splitext(path)[1].lower() or ".bin"
             fd, tmp_name = tempfile.mkstemp(prefix="moyu-arc-", suffix=suffix)
             os.close(fd)
             spooled = Path(tmp_name)
             spooled.write_bytes(data)
-            self._spool_cache[path] = spooled
-            if len(self._spool_cache) > 2:
-                _, old_path = self._spool_cache.popitem(last=False)
-                old_path.unlink(missing_ok=True)
-        else:
-            self._spool_cache.move_to_end(path)
+            with self._cache_lock:
+                self._spool_cache[path] = spooled
+                self._spool_cache.move_to_end(path)
+                self._spool_refs[spooled] = self._spool_refs.get(spooled, 0) + 1
+                if len(self._spool_cache) > 2:
+                    _, old_path = self._spool_cache.popitem(last=False)
+                    if self._spool_refs.get(old_path, 0) > 0:
+                        self._pending_unlink.add(old_path)
+                    else:
+                        old_path.unlink(missing_ok=True)
         handle = open_path_archive(spooled)
         try:
             yield handle
         finally:
             handle.close()
+            with self._cache_lock:
+                left = max(0, self._spool_refs.get(spooled, 1) - 1)
+                if left == 0:
+                    self._spool_refs.pop(spooled, None)
+                    if spooled in self._pending_unlink:
+                        self._pending_unlink.discard(spooled)
+                        spooled.unlink(missing_ok=True)
+                else:
+                    self._spool_refs[spooled] = left
 
     def write_new_file(self, path: str, data: bytes, max_bytes: int) -> None:
         if len(data) > max_bytes:
@@ -544,10 +591,18 @@ class SMBBackend(StorageBackend):
         client.remove(path, **self.opts)
 
     def close(self) -> None:
-        self._archive_cache.clear()
-        for spooled in self._spool_cache.values():
-            spooled.unlink(missing_ok=True)
-        self._spool_cache.clear()
+        with self._cache_lock:
+            self._archive_cache.clear()
+            for spooled in list(self._spool_cache.values()):
+                if self._spool_refs.get(spooled, 0) > 0:
+                    self._pending_unlink.add(spooled)
+                else:
+                    spooled.unlink(missing_ok=True)
+            self._spool_cache.clear()
+            for pending in list(self._pending_unlink):
+                if self._spool_refs.get(pending, 0) == 0:
+                    pending.unlink(missing_ok=True)
+                    self._pending_unlink.discard(pending)
         cache = self.opts.get("connection_cache")
         if cache is not None and smbclient is not None:
             try:
@@ -565,6 +620,8 @@ class LocalBackend(StorageBackend):
     def __init__(self, root: Path) -> None:
         self._root = root.resolve()
         self.root_path = f"local://{self._root.as_posix()}"
+        self._zip_lock = threading.Lock()
+        self._zip_pool: OrderedDict[str, tuple[int, int, threading.Lock, zipfile.ZipFile]] = OrderedDict()
 
     def _resolve(self, path: str) -> Path:
         raw = path[8:] if path.startswith("local://") else path
@@ -574,9 +631,8 @@ class LocalBackend(StorageBackend):
         return candidate
 
     def join(self, parent: str, child: str) -> str:
-        if "/" in child or "\\" in child or child in (".", "..") or "\x00" in child:
-            raise ValueError("无效的文件名。")
-        target = self._resolve(str(self._resolve(parent) / child))
+        safe = _validate_child_segment(child)
+        target = self._resolve(str(self._resolve(parent) / safe))
         return f"local://{target.as_posix()}"
 
     def dirname(self, path: str) -> str:
@@ -630,13 +686,58 @@ class LocalBackend(StorageBackend):
     @contextlib.contextmanager
     def open_archive_handle(self, path: str, max_bytes: int) -> Iterator[ArchiveHandle]:
         target = self._resolve(path)
-        if target.stat().st_size > max_bytes:
+        st = target.stat()
+        if st.st_size > max_bytes:
             raise ValueError(f"压缩包超过 {max_bytes // (1024 * 1024)} MiB。")
-        handle = open_path_archive(target)
+        if target.suffix.lower() not in ZIP_EXTS:
+            handle = open_path_archive(target)
+            try:
+                yield handle
+            finally:
+                handle.close()
+            return
+
+        pool_key = str(target)
+        sig = (st.st_mtime_ns, st.st_size)
+        evicted: tuple[threading.Lock, zipfile.ZipFile] | None = None
+        with self._zip_lock:
+            entry = self._zip_pool.get(pool_key)
+            if entry is not None and (entry[0], entry[1]) == sig:
+                self._zip_pool.move_to_end(pool_key)
+                entry_lock, zf = entry[2], entry[3]
+            else:
+                if entry is not None:
+                    evicted = (entry[2], entry[3])
+                    self._zip_pool.pop(pool_key, None)
+                zf = zipfile.ZipFile(target, "r")
+                entry_lock = threading.Lock()
+                self._zip_pool[pool_key] = (sig[0], sig[1], entry_lock, zf)
+                if len(self._zip_pool) > _LOCAL_ZIP_POOL_SIZE:
+                    _, old = self._zip_pool.popitem(last=False)
+                    if evicted is None:
+                        evicted = (old[2], old[3])
+            entry_lock.acquire()
+        if evicted is not None:
+            with evicted[0]:
+                try:
+                    evicted[1].close()
+                except Exception:
+                    pass
         try:
-            yield handle
+            yield ArchiveHandle(zip_obj=zf, owns_zip=False)
         finally:
-            handle.close()
+            entry_lock.release()
+
+    def close(self) -> None:
+        with self._zip_lock:
+            entries = list(self._zip_pool.values())
+            self._zip_pool.clear()
+        for _mtime, _size, entry_lock, zf in entries:
+            with entry_lock:
+                try:
+                    zf.close()
+                except Exception:
+                    pass
 
     def write_new_file(self, path: str, data: bytes, max_bytes: int) -> None:
         if len(data) > max_bytes:
@@ -707,12 +808,18 @@ class WebDAVBackend(StorageBackend):
             self._headers["Authorization"] = f"Basic {token}"
         self._archive_cache: OrderedDict[str, bytes] = OrderedDict()
         self._spool_cache: OrderedDict[str, Path] = OrderedDict()
+        self._cache_lock = threading.Lock()
+        self._spool_refs: dict[Path, int] = {}
+        self._pending_unlink: set[Path] = set()
+        self._tls = threading.local()
+        self._conns_lock = threading.Lock()
+        self._all_conns: set[http.client.HTTPConnection] = set()
 
     def _encode_url_path(self, path: str) -> str:
         parts = urllib.parse.urlsplit(path)
         return urllib.parse.quote(parts.path, safe="/")
 
-    def _connect(self) -> http.client.HTTPConnection:
+    def _new_connection(self) -> http.client.HTTPConnection:
         host = self._parsed.hostname or ""
         port = self._parsed.port
         if self._parsed.scheme == "https":
@@ -720,10 +827,25 @@ class WebDAVBackend(StorageBackend):
             if not self._verify_tls:
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
-            return http.client.HTTPSConnection(
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
                 host, port or 443, timeout=self._timeout, context=ctx
             )
-        return http.client.HTTPConnection(host, port or 80, timeout=self._timeout)
+        else:
+            conn = http.client.HTTPConnection(host, port or 80, timeout=self._timeout)
+        with self._conns_lock:
+            self._all_conns.add(conn)
+        return conn
+
+    def _drop_thread_conn(self) -> None:
+        conn = getattr(self._tls, "conn", None)
+        if conn is not None:
+            self._tls.conn = None
+            with self._conns_lock:
+                self._all_conns.discard(conn)
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _request(
         self,
@@ -734,24 +856,53 @@ class WebDAVBackend(StorageBackend):
         max_response_bytes: int | None = None,
     ) -> tuple[int, bytes]:
         headers = dict(self._headers)
+        headers["Connection"] = "keep-alive"
         if extra_headers:
             headers.update(extra_headers)
         req_path = self._encode_url_path(url)
-        conn = self._connect()
-        try:
-            conn.request(method, req_path, body=body, headers=headers)
-            resp = conn.getresponse()
-            if max_response_bytes is not None:
-                data = resp.read(max_response_bytes + 1)
-                if len(data) > max_response_bytes:
-                    raise ValueError(
-                        f"文件超过 {max_response_bytes // (1024 * 1024)} MiB。"
-                    )
-            else:
-                data = resp.read()
-            return resp.status, data
-        finally:
-            conn.close()
+        _check_header_safe(req_path)
+        for hk, hv in headers.items():
+            _check_header_safe(hk)
+            _check_header_safe(hv)
+
+        idempotent = method.upper() in ("GET", "HEAD", "PROPFIND")
+        attempts = 2 if idempotent else 1
+        last_exc: Exception | None = None
+        for _attempt in range(attempts):
+            conn = getattr(self._tls, "conn", None)
+            if conn is None:
+                conn = self._new_connection()
+                self._tls.conn = conn
+            try:
+                conn.request(method, req_path, body=body, headers=headers)
+                resp = conn.getresponse()
+                if max_response_bytes is not None:
+                    data = resp.read(max_response_bytes + 1)
+                    if len(data) > max_response_bytes:
+                        self._drop_thread_conn()
+                        raise ValueError(
+                            f"文件超过 {max_response_bytes // (1024 * 1024)} MiB。"
+                        )
+                else:
+                    data = resp.read()
+                status = resp.status
+                if resp.will_close:
+                    self._drop_thread_conn()
+                return status, data
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                BrokenPipeError,
+                ConnectionResetError,
+            ) as exc:
+                self._drop_thread_conn()
+                last_exc = exc
+                continue
+            except Exception:
+                self._drop_thread_conn()
+                raise
+        assert last_exc is not None
+        raise last_exc
 
     def _build_url(self, decoded_path: str) -> str:
         scheme = self._parsed.scheme
@@ -761,8 +912,9 @@ class WebDAVBackend(StorageBackend):
         return f"{scheme}://{host_str}{port_str}{decoded_path}"
 
     def join(self, parent: str, child: str) -> str:
+        safe = _validate_child_segment(child)
         base = urllib.parse.urlsplit(parent).path.rstrip("/")
-        return self._build_url(f"{base}/{child}")
+        return self._build_url(f"{base}/{safe}")
 
     def dirname(self, path: str) -> str:
         p = urllib.parse.urlsplit(path).path.rstrip("/")
@@ -837,14 +989,17 @@ class WebDAVBackend(StorageBackend):
 
     @contextlib.contextmanager
     def open_archive(self, path: str, max_bytes: int) -> Iterator[zipfile.ZipFile]:
-        data = self._archive_cache.get(path)
+        with self._cache_lock:
+            data = self._archive_cache.get(path)
+            if data is not None:
+                self._archive_cache.move_to_end(path)
         if data is None:
             data = self.read_bytes(path, max_bytes)
-            self._archive_cache[path] = data
-            if len(self._archive_cache) > _ARCHIVE_CACHE_SIZE:
-                self._archive_cache.popitem(last=False)
-        else:
-            self._archive_cache.move_to_end(path)
+            with self._cache_lock:
+                self._archive_cache[path] = data
+                self._archive_cache.move_to_end(path)
+                if len(self._archive_cache) > _ARCHIVE_CACHE_SIZE:
+                    self._archive_cache.popitem(last=False)
         with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
             yield zf
 
@@ -905,14 +1060,17 @@ class WebDAVBackend(StorageBackend):
     @contextlib.contextmanager
     def open_archive_handle(self, path: str, max_bytes: int) -> Iterator[ArchiveHandle]:
         if path.lower().endswith(ZIP_EXTS):
-            data = self._archive_cache.get(path)
+            with self._cache_lock:
+                data = self._archive_cache.get(path)
+                if data is not None:
+                    self._archive_cache.move_to_end(path)
             if data is None:
                 data = self.read_bytes(path, max_bytes)
-                self._archive_cache[path] = data
-                if len(self._archive_cache) > _ARCHIVE_CACHE_SIZE:
-                    self._archive_cache.popitem(last=False)
-            else:
-                self._archive_cache.move_to_end(path)
+                with self._cache_lock:
+                    self._archive_cache[path] = data
+                    self._archive_cache.move_to_end(path)
+                    if len(self._archive_cache) > _ARCHIVE_CACHE_SIZE:
+                        self._archive_cache.popitem(last=False)
             handle = open_bytes_zip(data)
             try:
                 yield handle
@@ -920,25 +1078,44 @@ class WebDAVBackend(StorageBackend):
                 handle.close()
             return
 
-        spooled = self._spool_cache.get(path)
-        if spooled is None or not spooled.exists():
+        with self._cache_lock:
+            spooled = self._spool_cache.get(path)
+            if spooled is not None and spooled.exists():
+                self._spool_cache.move_to_end(path)
+                self._spool_refs[spooled] = self._spool_refs.get(spooled, 0) + 1
+            else:
+                spooled = None
+        if spooled is None:
             data = self.read_bytes(path, max_bytes)
             suffix = posixpath.splitext(path)[1].lower() or ".bin"
             fd, tmp_name = tempfile.mkstemp(prefix="moyu-dav-", suffix=suffix)
             os.close(fd)
             spooled = Path(tmp_name)
             spooled.write_bytes(data)
-            self._spool_cache[path] = spooled
-            if len(self._spool_cache) > 2:
-                _, old_path = self._spool_cache.popitem(last=False)
-                old_path.unlink(missing_ok=True)
-        else:
-            self._spool_cache.move_to_end(path)
+            with self._cache_lock:
+                self._spool_cache[path] = spooled
+                self._spool_cache.move_to_end(path)
+                self._spool_refs[spooled] = self._spool_refs.get(spooled, 0) + 1
+                if len(self._spool_cache) > 2:
+                    _, old_path = self._spool_cache.popitem(last=False)
+                    if self._spool_refs.get(old_path, 0) > 0:
+                        self._pending_unlink.add(old_path)
+                    else:
+                        old_path.unlink(missing_ok=True)
         handle = open_path_archive(spooled)
         try:
             yield handle
         finally:
             handle.close()
+            with self._cache_lock:
+                left = max(0, self._spool_refs.get(spooled, 1) - 1)
+                if left == 0:
+                    self._spool_refs.pop(spooled, None)
+                    if spooled in self._pending_unlink:
+                        self._pending_unlink.discard(spooled)
+                        spooled.unlink(missing_ok=True)
+                else:
+                    self._spool_refs[spooled] = left
 
     def write_new_file(self, path: str, data: bytes, max_bytes: int) -> None:
         if len(data) > max_bytes:
@@ -961,10 +1138,26 @@ class WebDAVBackend(StorageBackend):
             raise OSError(f"WebDAV DELETE failed with HTTP {st}")
 
     def close(self) -> None:
-        self._archive_cache.clear()
-        for spooled in self._spool_cache.values():
-            spooled.unlink(missing_ok=True)
-        self._spool_cache.clear()
+        with self._conns_lock:
+            conns = list(self._all_conns)
+            self._all_conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        with self._cache_lock:
+            self._archive_cache.clear()
+            for spooled in list(self._spool_cache.values()):
+                if self._spool_refs.get(spooled, 0) > 0:
+                    self._pending_unlink.add(spooled)
+                else:
+                    spooled.unlink(missing_ok=True)
+            self._spool_cache.clear()
+            for pending in list(self._pending_unlink):
+                if self._spool_refs.get(pending, 0) == 0:
+                    pending.unlink(missing_ok=True)
+                    self._pending_unlink.discard(pending)
         self._headers.clear()
 
 

@@ -21,7 +21,7 @@ from PIL import Image
 from moyu import storage
 from moyu.config import Config
 from moyu.entrypoint import ensure_admin, ensure_tls_cert
-from moyu.server import ACCOUNTS_KEY, TRANSLATOR_KEY, create_app
+from moyu.server import ACCOUNTS_KEY, CONFIG_KEY, TRANSLATOR_KEY, create_app
 
 
 def _build_mock_smbclient(root: Path) -> types.SimpleNamespace:
@@ -576,14 +576,14 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
                 db.close()
 
     async def test_dual_password_private_vault_and_library_switching(self) -> None:
-        # 1. Admin default home points to <local_root>/admin (not raw <local_root>)
-        admin_home = self.local_root / "admin"
-        admin_home.mkdir()
+        # 1. Admin default home points to <local_root>/admin/default (not raw <local_root>)
+        admin_home = self.local_root / "admin" / "default"
+        admin_home.mkdir(parents=True)
         (admin_home / "admin_only.txt").write_bytes(b"admin note")
         admin_info = await self._api("/signin", {"name": "admin", "pw": "test-password"})
         admin_home_entries = [x for x in admin_info["libraries"] if x["id"] == "env:admin-home"]
         self.assertEqual(len(admin_home_entries), 1)
-        self.assertEqual(admin_home_entries[0]["name"], "我的书库")
+        self.assertEqual(admin_home_entries[0]["name"], "默认书库")
         self.assertEqual(admin_home_entries[0]["path"], str(admin_home))
         self.assertFalse(any(x["path"] == str(self.local_root) for x in admin_info["libraries"]))
         await self._api("/connect", {"library_id": "env:admin-home"})
@@ -632,21 +632,21 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
                 "auto_home": True,
             },
         )
-        alice_home = self.local_root / "alice"
+        alice_home = self.local_root / "alice" / "default"
         self.assertTrue(alice_home.is_dir())
         (alice_home / "mine.txt").write_bytes(b"alice note")
         priv_dir = alice_home / "vault"
-        priv_dir.mkdir()
+        priv_dir.mkdir(parents=True)
         (priv_dir / "secret.txt").write_bytes(b"vault note")
 
-        # 2. Normal login: one-click switching between 我的书库 and 公共漫画
+        # 2. Normal login: one-click switching between 默认书库 and 公共漫画
         await self._api("/exit", {})
         info_norm = await self._api("/signin", {"name": "alice", "pw": "alice-normal"})
         self.assertFalse(info_norm["private_mode"])
         names = [x["name"] for x in info_norm["libraries"]]
-        self.assertIn("我的书库", names)
+        self.assertIn("默认书库", names)
         self.assertIn("公共漫画", names)
-        home_id = next(x["id"] for x in info_norm["libraries"] if x["name"] == "我的书库")
+        home_id = next(x["id"] for x in info_norm["libraries"] if x["name"] == "默认书库")
 
         # Switch to home then shared without logout
         sw_home = await self._api("/connect", {"library_id": home_id})
@@ -825,36 +825,78 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(custom_carol.is_dir())
         await self._api("/exit", {})
         carol_info = await self._api("/signin", {"name": "carol", "pw": "carol-password-1"})
-        carol_home = next(x for x in carol_info["libraries"] if x["name"] == "我的书库")
+        carol_home = next(x for x in carol_info["libraries"] if x["name"] == "默认书库")
         self.assertEqual(carol_home["path"], str(custom_carol.resolve()))
 
-        # 9. Per-item private_items for both a comic and a novel inside a normal library
+        # 9. Shared library items CANNOT be moved into independent space;
+        #    personal library items (comic + novel) CAN be dropped in & restored.
         import zipfile
 
-        (shared_dir / "hidden_comic.cbz").write_bytes(b"")
-        with zipfile.ZipFile(shared_dir / "hidden_comic.cbz", "w") as zf:
+        (alice_home / "hidden_comic.cbz").write_bytes(b"")
+        with zipfile.ZipFile(alice_home / "hidden_comic.cbz", "w") as zf:
             zf.writestr("1.jpg", _sample_jpeg_bytes("blue"))
-        (shared_dir / "hidden_novel.txt").write_bytes(b"secret novel text")
+        (alice_home / "hidden_novel.txt").write_bytes(b"secret novel text")
 
-        # Connect normal alice to shared_comics and wait briefly for scan
+        # Verify shared library rejects moving items into independent space
         await self._api("/exit", {})
         await self._api("/signin", {"name": "alice", "pw": "alice-normal"})
         await self._api("/connect", {"library_id": shared_id})
+        for _ in range(20):
+            pub_books = await self._api("/books?start=0")
+            if not pub_books["busy"]:
+                break
+            await asyncio.sleep(0.05)
+        pub_key = next(b[0] for b in pub_books["items"] if b[1] == "pub.txt")
+        self.assertTrue(pub_books["lib_shared"])
+        await self._api("/private-items", {"keys": [pub_key], "private": True}, 400)
+
+        # Connect normal alice to personal home library and wait briefly for scan
+        await self._api("/connect", {"library_id": home_id})
         for _ in range(20):
             books_res = await self._api("/books?start=0")
             if not books_res["busy"]:
                 break
             await asyncio.sleep(0.05)
+        self.assertFalse(books_res["lib_shared"])
         comic_key = next(b[0] for b in books_res["items"] if b[1] == "hidden_comic.cbz")
         novel_key = next(b[0] for b in books_res["items"] if b[1] == "hidden_novel.txt")
 
-        # Normal session rejected with 403
-        await self._api("/private-items", {"keys": [comic_key, novel_key], "private": True}, 403)
+        # Normal session CANNOT restore hidden items (403)
+        await self._api("/private-items", {"keys": [comic_key], "private": False}, 403)
 
-        # Private session marks both comic & novel private inside normal library
+        # Normal session CAN one-way drop-in items (returns empty private_items list)
+        drop_res = await self._api(
+            "/private-items", {"keys": [comic_key, novel_key], "private": True}
+        )
+        self.assertEqual(drop_res["private_items"], [])
+        self.assertEqual(drop_res["moved"], 2)
+
+        # Normal session CAN also one-way add an independent-space library (hidden from normal /me)
+        normal_drop_dir = alice_home / "normal_drop_vault"
+        normal_drop_dir.mkdir()
+        r_drop_lib = await self._api(
+            "/libraries",
+            {
+                "name": "单向移入库",
+                "protocol": "local",
+                "path": str(normal_drop_dir),
+                "is_private": True,
+            },
+        )
+        self.assertTrue(r_drop_lib["library"]["is_private"])
+        self.assertFalse(any(x["name"] == "单向移入库" for x in r_drop_lib["libraries"]))
+
+        # Verify dropped-in items vanished from normal session immediately
+        books_after_drop = await self._api("/books?start=0")
+        after_drop_keys = {b[0] for b in books_after_drop["items"]}
+        self.assertNotIn(comic_key, after_drop_keys)
+        self.assertNotIn(novel_key, after_drop_keys)
+
+        # Private session sees both dropped-in items and dropped-in library
         await self._api("/exit", {})
-        await self._api("/signin", {"name": "alice", "pw": "alice-secret"})
-        await self._api("/connect", {"library_id": shared_id})
+        priv_info = await self._api("/signin", {"name": "alice", "pw": "alice-secret"})
+        self.assertTrue(any(x["name"] == "单向移入库" for x in priv_info["libraries"]))
+        await self._api("/connect", {"library_id": home_id})
         pm_res = await self._api(
             "/private-items", {"keys": [comic_key, novel_key], "private": True}
         )
@@ -874,7 +916,7 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
         # Normal login: both hidden from /books and direct access returns 404
         await self._api("/exit", {})
         await self._api("/signin", {"name": "alice", "pw": "alice-normal"})
-        await self._api("/connect", {"library_id": shared_id})
+        await self._api("/connect", {"library_id": home_id})
         for _ in range(20):
             books_after = await self._api("/books?start=0")
             if not books_after["busy"]:
@@ -892,7 +934,7 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
         # Private session removes them back out -> visible again in normal login
         await self._api("/exit", {})
         await self._api("/signin", {"name": "alice", "pw": "alice-secret"})
-        await self._api("/connect", {"library_id": shared_id})
+        await self._api("/connect", {"library_id": home_id})
         unpm_res = await self._api(
             "/private-items", {"keys": [comic_key, novel_key], "private": False}
         )
@@ -900,7 +942,7 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(novel_key, unpm_res["private_items"])
         await self._api("/exit", {})
         await self._api("/signin", {"name": "alice", "pw": "alice-normal"})
-        await self._api("/connect", {"library_id": shared_id})
+        await self._api("/connect", {"library_id": home_id})
         for _ in range(20):
             books_restored = await self._api("/books?start=0")
             if not books_restored["busy"]:
@@ -1142,6 +1184,551 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(r3.status, 403)
                 self.assertIn("同源校验失败", (await r3.json())["error"])
+
+    async def test_system_config_hot_reload_and_anti_lockout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            cfg = Config(
+                host="0.0.0.0",
+                port=8443,
+                allowed_client_nets=(ipaddress.ip_network("127.0.0.0/8"),),
+                allowed_nas_nets=(ipaddress.ip_network("192.168.0.0/16"),),
+                state_dir=state,
+                tls_enabled=False,
+                trust_proxy=False,
+                cookie_secure=False,
+                cookie_secure_mode="auto",
+                log_level="INFO",
+            )
+            app = create_app(cfg)
+            app[ACCOUNTS_KEY].create_user("admin", "adm-pw", admin=True, editor=True)
+            app[ACCOUNTS_KEY].create_user("bob", "bob-pw", admin=False, editor=False)
+
+            hdrs = {
+                "Host": "127.0.0.1:8443",
+                "Origin": "http://127.0.0.1:8443",
+                "X-Moyu": "1",
+            }
+            async with TestClient(TestServer(app)) as cli:
+                # Non-admin denied
+                rb = await cli.post(
+                    "/signin", headers=hdrs, json={"name": "bob", "pw": "bob-pw"}
+                )
+                self.assertEqual(rb.status, 200)
+                bob_hdrs = {**hdrs, "Cookie": "moyu2=" + rb.cookies["moyu2"].value}
+                self.assertEqual(
+                    (await cli.get("/system/config", headers=bob_hdrs)).status, 403
+                )
+                self.assertEqual(
+                    (
+                        await cli.post(
+                            "/system/config", headers=bob_hdrs, json={"log_level": "DEBUG"}
+                        )
+                    ).status,
+                    403,
+                )
+
+                # Admin login
+                ra = await cli.post(
+                    "/signin", headers=hdrs, json={"name": "admin", "pw": "adm-pw"}
+                )
+                self.assertEqual(ra.status, 200)
+                adm_hdrs = {**hdrs, "Cookie": "moyu2=" + ra.cookies["moyu2"].value}
+
+                # Defaults
+                r_get = await cli.get("/system/config", headers=adm_hdrs)
+                self.assertEqual(r_get.status, 200)
+                data = await r_get.json()
+                self.assertEqual(data["overridden"], [])
+                self.assertFalse(data["trust_proxy"])
+                self.assertEqual(data["cookie_secure_mode"], "auto")
+                self.assertEqual(data["log_level"], "INFO")
+
+                # Anti-lockout: reject client net excluding 127.0.0.1
+                r_lock_ip = await cli.post(
+                    "/system/config",
+                    headers=adm_hdrs,
+                    json={"allowed_client_nets": "10.0.0.0/8"},
+                )
+                self.assertEqual(r_lock_ip.status, 400)
+                self.assertIn("防锁死", (await r_lock_ip.json())["error"])
+                self.assertEqual(
+                    app[CONFIG_KEY].allowed_client_nets,
+                    (ipaddress.ip_network("127.0.0.0/8"),),
+                )
+
+                # Anti-lockout: reject allowed_hosts excluding current Host
+                r_lock_host = await cli.post(
+                    "/system/config",
+                    headers=adm_hdrs,
+                    json={"allowed_hosts": "other.invalid"},
+                )
+                self.assertEqual(r_lock_host.status, 400)
+                self.assertIn("防锁死", (await r_lock_host.json())["error"])
+                self.assertEqual(app[CONFIG_KEY].allowed_hosts, ())
+
+                # Hot-reload update across all 9 fields
+                r_upd = await cli.post(
+                    "/system/config",
+                    headers=adm_hdrs,
+                    json={
+                        "trust_proxy": True,
+                        "cookie_secure_mode": "false",
+                        "allowed_hosts": "127.0.0.1:8443, moyu.local",
+                        "allowed_client_nets": "127.0.0.0/8, 192.168.0.0/16",
+                        "allowed_nas_nets": "10.0.0.0/8, 192.168.0.0/16",
+                        "allow_public_webdav": True,
+                        "webdav_verify_tls": False,
+                        "default_user_local_roots": "/library/{user}",
+                        "log_level": "DEBUG",
+                    },
+                )
+                self.assertEqual(r_upd.status, 200)
+                upd = await r_upd.json()
+                self.assertTrue(upd["trust_proxy"])
+                self.assertEqual(upd["cookie_secure_mode"], "false")
+                self.assertFalse(upd["cookie_secure_effective"])
+                self.assertEqual(len(upd["overridden"]), 9)
+                self.assertTrue(app[CONFIG_KEY].trust_proxy)
+                self.assertTrue(app[CONFIG_KEY].allow_public_webdav)
+                self.assertFalse(app[CONFIG_KEY].webdav_verify_tls)
+                self.assertEqual(app[CONFIG_KEY].log_level, "DEBUG")
+
+            # Persistence across fresh create_app()
+            cfg_fresh = Config(
+                host="0.0.0.0",
+                port=8443,
+                allowed_client_nets=(ipaddress.ip_network("127.0.0.0/8"),),
+                allowed_nas_nets=(ipaddress.ip_network("192.168.0.0/16"),),
+                state_dir=state,
+                tls_enabled=False,
+                trust_proxy=False,
+                cookie_secure=False,
+                cookie_secure_mode="auto",
+                log_level="INFO",
+            )
+            app2 = create_app(cfg_fresh)
+            self.assertTrue(app2[CONFIG_KEY].trust_proxy)
+            self.assertEqual(app2[CONFIG_KEY].cookie_secure_mode, "false")
+            self.assertFalse(app2[CONFIG_KEY].cookie_secure)
+            self.assertEqual(app2[CONFIG_KEY].allowed_hosts, ("127.0.0.1:8443", "moyu.local"))
+            self.assertTrue(app2[CONFIG_KEY].allow_public_webdav)
+            self.assertFalse(app2[CONFIG_KEY].webdav_verify_tls)
+            self.assertEqual(app2[CONFIG_KEY].default_user_local_roots, "/library/{user}")
+            self.assertEqual(app2[CONFIG_KEY].log_level, "DEBUG")
+
+            # Reset back to env defaults
+            async with TestClient(TestServer(app2)) as cli2:
+                ra2 = await cli2.post(
+                    "/signin", headers=hdrs, json={"name": "admin", "pw": "adm-pw"}
+                )
+                self.assertEqual(ra2.status, 200)
+                adm_hdrs2 = {**hdrs, "Cookie": "moyu2=" + ra2.cookies["moyu2"].value}
+                r_rst = await cli2.post(
+                    "/system/config", headers=adm_hdrs2, json={"reset": True}
+                )
+                self.assertEqual(r_rst.status, 200)
+                rst = await r_rst.json()
+                self.assertEqual(rst["overridden"], [])
+                self.assertFalse(rst["trust_proxy"])
+                self.assertEqual(rst["cookie_secure_mode"], "auto")
+                self.assertEqual(rst["allowed_hosts"], "")
+                self.assertFalse(rst["allow_public_webdav"])
+                self.assertTrue(rst["webdav_verify_tls"])
+                self.assertEqual(rst["default_user_local_roots"], "none")
+                self.assertEqual(rst["log_level"], "INFO")
+
+    async def test_admin_cannot_view_connect_or_delete_other_user_libraries(self) -> None:
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        bob_home = self.local_root / "bob"
+        bob_home.mkdir()
+        bob_extra = self.local_root / "bob_extra"
+        bob_extra.mkdir()
+
+        # Create bob with auto-assigned home library
+        await self._api(
+            "/admin",
+            {
+                "action": "create",
+                "name": "bob",
+                "pw": "bob-pw",
+                "editor": False,
+                "home_path": str(bob_home),
+                "local_roots": str(self.local_root),
+            },
+        )
+        # Bob signs in and creates his own personal library
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "bob", "pw": "bob-pw"})
+        r_bob_create = await self._api(
+            "/libraries",
+            {
+                "name": "Bob私藏",
+                "protocol": "local",
+                "path": str(bob_extra),
+            },
+        )
+        bob_extra_id = str(r_bob_create["library"]["id"])
+        bob_home_lib = next(
+            x for x in r_bob_create["libraries"] if x["path"] == str(bob_home.resolve())
+        )
+        bob_home_id = str(bob_home_lib["id"])
+
+        # Admin signs in: cannot see, connect to, or individually delete bob's libraries
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        adm_libs = await self._api("/libraries?scope=admin")
+        adm_ids = {str(x["id"]) for x in adm_libs["libraries"]}
+        self.assertNotIn(bob_home_id, adm_ids)
+        self.assertNotIn(bob_extra_id, adm_ids)
+
+        await self._api("/connect", {"library_id": bob_extra_id}, status=400)
+        await self._api("/connect", {"library_id": bob_home_id}, status=400)
+        await self._api("/libraries/delete", {"id": bob_extra_id}, status=400)
+        await self._api("/libraries/delete", {"id": bob_home_id}, status=400)
+
+        # Admin deleting bob as a whole cascades and removes bob's libraries
+        await self._api("/admin", {"action": "delete", "name": "bob"})
+        from moyu.server import DB_KEY
+
+        leftover = (
+            self.app[DB_KEY]
+            .execute("SELECT id FROM libraries WHERE owner = 'bob'")
+            .fetchall()
+        )
+        self.assertEqual(leftover, [])
+
+    async def test_regular_user_can_create_public_library_within_own_roots(self) -> None:
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        bob_root = self.local_root / "bob_root"
+        bob_share = bob_root / "shared_with_all"
+        outside_dir = self.local_root / "other_secret"
+        bob_share.mkdir(parents=True)
+        outside_dir.mkdir(parents=True)
+
+        await self._api(
+            "/admin",
+            {
+                "action": "create",
+                "name": "bob",
+                "pw": "bob-pw",
+                "editor": False,
+                "local_roots": str(bob_root),
+            },
+        )
+        await self._api(
+            "/admin",
+            {
+                "action": "create",
+                "name": "carol",
+                "pw": "carol-pw",
+                "editor": False,
+                "local_roots": "",
+            },
+        )
+
+        # Bob cannot share a folder outside his authorized roots
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "bob", "pw": "bob-pw"})
+        await self._api(
+            "/libraries",
+            {
+                "name": "越权共享",
+                "protocol": "local",
+                "path": str(outside_dir),
+                "is_public": True,
+            },
+            status=400,
+        )
+
+        # Bob creates a public library inside his own authorized root
+        r_pub = await self._api(
+            "/libraries",
+            {
+                "name": "Bob共享库",
+                "protocol": "local",
+                "path": str(bob_share),
+                "is_public": True,
+            },
+        )
+        pub_id = str(r_pub["library"]["id"])
+        self.assertEqual(r_pub["library"]["owner"], "")
+        self.assertTrue(r_pub["library"]["can_delete"])
+
+        # Carol can see and connect, but cannot delete Bob's public library
+        await self._api("/exit", {})
+        carol_me = await self._api("/signin", {"name": "carol", "pw": "carol-pw"})
+        carol_pub = next(x for x in carol_me["libraries"] if str(x["id"]) == pub_id)
+        self.assertFalse(carol_pub["can_delete"])
+        await self._api("/connect", {"library_id": pub_id})
+        await self._api("/libraries/delete", {"id": pub_id}, status=403)
+
+        # Admin can also see and connect to Bob's public library
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        adm_libs = await self._api("/libraries?scope=admin")
+        self.assertTrue(any(str(x["id"]) == pub_id for x in adm_libs["libraries"]))
+        await self._api("/connect", {"library_id": pub_id})
+
+        # Bob (the creator) can delete his own public library
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "bob", "pw": "bob-pw"})
+        await self._api("/libraries/delete", {"id": pub_id})
+
+    async def test_document_shelves_and_favorites(self):
+        doc_path = self.local_root / "reading_note.txt"
+        doc_path.write_text("hello unified shelves", encoding="utf-8")
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        await self._api(
+            "/connect",
+            {"protocol": "local", "path": str(self.local_root)},
+        )
+        books = await self._api("/books?start=0")
+        while books["busy"]:
+            await asyncio.sleep(0.05)
+            books = await self._api("/books?start=0")
+        doc_item = next(item for item in books["items"] if item[1] == "reading_note.txt")
+        doc_key = doc_item[0]
+        self.assertEqual(doc_item[2], 0)
+        self.assertEqual(doc_item[3], "txt")
+
+        # Create shelf and organize document via favorite, save, and batch
+        await self._api("/shelves", {"action": "create", "name": "文档合集"})
+        fav_res = await self._api("/shelves", {"action": "favorite", "key": doc_key})
+        self.assertTrue(fav_res["meta"][doc_key]["favorite"])
+
+        save_res = await self._api(
+            "/shelves",
+            {"action": "save", "key": doc_key, "name": "文档合集", "tags": []},
+        )
+        self.assertEqual(save_res["meta"][doc_key]["shelf"], "文档合集")
+        self.assertTrue(save_res["meta"][doc_key]["favorite"])
+
+        batch_res = await self._api(
+            "/shelves",
+            {"action": "batch", "op": "shelf", "keys": [doc_key], "name": "文档合集"},
+        )
+        self.assertEqual(batch_res["meta"][doc_key]["shelf"], "文档合集")
+
+        refreshed = await self._api("/books?start=0")
+        self.assertIn(doc_key, refreshed["meta"])
+        self.assertTrue(refreshed["meta"][doc_key]["favorite"])
+        self.assertEqual(refreshed["meta"][doc_key]["shelf"], "文档合集")
+
+    async def test_progress_visibility_across_normal_and_full_space(self):
+        norm_dir = self.local_root / "alice_norm"
+        priv_dir = self.local_root / "alice_priv"
+        norm_dir.mkdir(parents=True)
+        priv_dir.mkdir(parents=True)
+        for folder, title in ((norm_dir, "NormalBook"), (priv_dir, "SecretBook")):
+            cbz = folder / f"{title}.cbz"
+            with zipfile.ZipFile(cbz, "w") as zf:
+                zf.writestr("1.jpg", _sample_jpeg_bytes("red"))
+                zf.writestr("2.jpg", _sample_jpeg_bytes("blue"))
+                zf.writestr("3.jpg", _sample_jpeg_bytes("green"))
+        extra_norm = norm_dir / "MovedBook.cbz"
+        with zipfile.ZipFile(extra_norm, "w") as zf:
+            zf.writestr("1.jpg", _sample_jpeg_bytes("yellow"))
+            zf.writestr("2.jpg", _sample_jpeg_bytes("purple"))
+
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        await self._api(
+            "/admin",
+            {
+                "action": "create",
+                "name": "puser",
+                "pw": "normal-pw",
+                "editor": True,
+                "local_roots": str(self.local_root),
+            },
+        )
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "puser", "pw": "normal-pw"})
+        await self._api(
+            "/private-password",
+            {"action": "set", "normal_pw": "normal-pw", "pw": "full-pw"},
+        )
+        r_norm = await self._api(
+            "/libraries",
+            {"name": "普通库", "protocol": "local", "path": str(norm_dir)},
+        )
+        norm_id = r_norm["library"]["id"]
+        r_priv = await self._api(
+            "/libraries",
+            {
+                "name": "隐私库",
+                "protocol": "local",
+                "path": str(priv_dir),
+                "is_private": True,
+            },
+        )
+        priv_id = r_priv["library"]["id"]
+
+        # 1. Read a normal book during Normal Login
+        await self._api("/connect", {"library_id": norm_id})
+        nb = await self._api("/books?start=0")
+        while nb["busy"]:
+            await asyncio.sleep(0.05)
+            nb = await self._api("/books?start=0")
+        norm_key = next(x[0] for x in nb["items"] if "NormalBook" in x[1])
+        moved_key = next(x[0] for x in nb["items"] if "MovedBook" in x[1])
+        await self._api("/progress", {"key": norm_key, "page": 2, "time": 1000000})
+        await self._api("/progress", {"key": moved_key, "page": 1, "time": 1000000})
+
+        # 2. Switch to Full Space login: normal progress appears in both single lib and virtual:all
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "puser", "pw": "full-pw"})
+        await self._api("/connect", {"library_id": "virtual:all"})
+        vb = await self._api("/books?start=0")
+        self.assertEqual(vb["progress"][norm_key]["page"], 2)
+        self.assertEqual(vb["progress"][moved_key]["page"], 1)
+
+        # Read a normal book further in Full Space -> syncs back to Normal Login
+        await self._api("/progress", {"key": norm_key, "page": 3, "time": 2000000})
+
+        # Read a privacy-library book in Full Space
+        await self._api("/connect", {"library_id": priv_id})
+        pb = await self._api("/books?start=0")
+        while pb["busy"]:
+            await asyncio.sleep(0.05)
+            pb = await self._api("/books?start=0")
+        priv_key = next(x[0] for x in pb["items"] if "SecretBook" in x[1])
+        await self._api("/progress", {"key": priv_key, "page": 2, "time": 2000000})
+
+        # Back in virtual:all immediately on start=0: privacy progress is visible & marked private
+        await self._api("/connect", {"library_id": "virtual:all"})
+        vb2 = await self._api("/books?start=0")
+        self.assertEqual(vb2["progress"][priv_key]["page"], 2)
+        self.assertIn(priv_key, vb2["private_progress"])
+        self.assertNotIn(norm_key, vb2["private_progress"])
+
+        # Move a normal book into privacy space
+        await self._api("/private-items", {"keys": [moved_key], "private": True})
+        vb3 = await self._api("/books?start=0")
+        self.assertEqual(vb3["progress"][moved_key]["page"], 1)
+        self.assertIn(moved_key, vb3["private_progress"])
+
+        # 3. Back in Normal Login: normal book reflects page 3; privacy-only records stay hidden
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "puser", "pw": "normal-pw"})
+        await self._api("/connect", {"library_id": norm_id})
+        nb2 = await self._api("/books?start=0")
+        self.assertEqual(nb2["progress"][norm_key]["page"], 3)
+        self.assertNotIn(priv_key, nb2["progress"])
+        self.assertNotIn(moved_key, nb2["progress"])
+
+        # 4. Move moved_key back to normal space -> progress reappears in Normal Login
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "puser", "pw": "full-pw"})
+        await self._api("/connect", {"library_id": "virtual:all"})
+        await self._api("/private-items", {"keys": [moved_key], "private": False})
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "puser", "pw": "normal-pw"})
+        await self._api("/connect", {"library_id": norm_id})
+        nb3 = await self._api("/books?start=0")
+        self.assertEqual(nb3["progress"][moved_key]["page"], 1)
+
+    async def test_multi_source_library_fault_isolation_and_mkdir(self):
+        # Set up admin default home and add a 2nd missing source directly to env:admin-home
+        admin_default = self.local_root / "admin" / "default"
+        admin_default.mkdir(parents=True)
+        (admin_default / "home_note.txt").write_text("from default", encoding="utf-8")
+        missing_src = self.local_root / "admin" / "extra_disk"
+
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        add_home = await self._api(
+            "/libraries/env:admin-home/sources",
+            {"protocol": "local", "path": str(missing_src)},
+        )
+        home_lib = add_home["library"]
+        home_id = home_lib["id"]
+        self.assertNotEqual(home_id, "env:admin-home")
+        self.assertEqual(home_lib["source_count"], 2)
+        self.assertEqual(home_lib["ready_count"], 1)
+        self.assertEqual(home_lib["fault_count"], 1)
+        self.assertTrue(home_lib["exists"])
+
+        # Connect to multi-source library: ready source works AND fault is accurately reported
+        await self._api("/connect", {"library_id": home_id})
+        books = await self._api("/books?start=0")
+        while books["busy"]:
+            await asyncio.sleep(0.05)
+            books = await self._api("/books?start=0")
+        self.assertEqual([b[1] for b in books["items"]], ["home_note.txt"])
+        self.assertEqual(len(books["source_errors"]), 1)
+        self.assertEqual(books["source_errors"][0]["path"], str(missing_src.resolve()))
+
+        # Admin creates the missing empty directory on demand
+        missing_sid = next(s["id"] for s in home_lib["sources"] if not s["exists"])
+        mk_res = await self._api(
+            f"/libraries/{home_id}/sources/mkdir",
+            {"source_id": missing_sid},
+        )
+        self.assertTrue(missing_src.is_dir())
+        self.assertEqual(mk_res["library"]["ready_count"], 2)
+        self.assertEqual(mk_res["library"]["fault_count"], 0)
+        (missing_src / "second_disk.txt").write_text("from second", encoding="utf-8")
+
+        # Reconnect picks up the newly mounted/created source with zero errors
+        await self._api("/connect", {"library_id": home_id})
+        books2 = await self._api("/books?start=0")
+        while books2["busy"]:
+            await asyncio.sleep(0.05)
+            books2 = await self._api("/books?start=0")
+        self.assertEqual(
+            sorted(b[1] for b in books2["items"]),
+            ["home_note.txt", "second_disk.txt"],
+        )
+        self.assertEqual(books2["source_errors"], [])
+
+        # Removing the 2nd source works; removing the last remaining source returns 400
+        del_res = await self._api(
+            f"/libraries/{home_id}/sources/delete",
+            {"source_id": missing_sid},
+        )
+        self.assertEqual(del_res["library"]["source_count"], 1)
+        last_sid = del_res["library"]["sources"][0]["id"]
+        await self._api(
+            f"/libraries/{home_id}/sources/delete",
+            {"source_id": last_sid},
+            status=400,
+        )
+
+        # Admin cannot add, delete, or mkdir sources on another user's personal library
+        alice_dir = self.local_root / "alice_own" / "default"
+        alice_dir.mkdir(parents=True)
+        await self._api(
+            "/admin",
+            {
+                "action": "create",
+                "name": "alice_m",
+                "pw": "alice-pw",
+                "editor": True,
+                "home_path": str(alice_dir),
+            },
+        )
+        await self._api("/exit", {})
+        alice_me = await self._api("/signin", {"name": "alice_m", "pw": "alice-pw"})
+        alice_lib_id = next(x["id"] for x in alice_me["libraries"] if x["name"] == "默认书库")
+        alice_src_id = next(x["sources"][0]["id"] for x in alice_me["libraries"] if x["id"] == alice_lib_id)
+
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        await self._api(
+            f"/libraries/{alice_lib_id}/sources",
+            {"protocol": "local", "path": str(self.local_root / "intrude")},
+            status=400,
+        )
+        await self._api(
+            f"/libraries/{alice_lib_id}/sources/delete",
+            {"source_id": alice_src_id},
+            status=400,
+        )
+        await self._api(
+            f"/libraries/{alice_lib_id}/sources/mkdir",
+            {"source_id": alice_src_id},
+            status=400,
+        )
 
 
 if __name__ == "__main__":

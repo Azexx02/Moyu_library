@@ -129,6 +129,7 @@ class Library:
         *,
         max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
         max_archive_bytes: int = DEFAULT_MAX_ARCHIVE_BYTES,
+        is_shared: bool = False,
     ) -> None:
         if isinstance(backend, StorageBackend):
             self.backend = backend
@@ -138,6 +139,7 @@ class Library:
         self.protocol = self.backend.protocol
         self.max_image_bytes = max_image_bytes
         self.max_archive_bytes = max_archive_bytes
+        self.is_shared = bool(is_shared)
         self.books: dict[str, BookEntry] = {}
         self.docs: dict[str, str] = {}
         self.parsed: dict[str, dict[str, Any]] = {}
@@ -295,22 +297,51 @@ class Library:
                         ]
                     )
 
-                for name in archives:
-                    archive_path = self.backend.join(path, name)
-                    try:
-                        inspected = await asyncio.to_thread(
-                            self._inspect_archive, archive_path
-                        )
-                    except Exception:
-                        self.errors += 1
-                        continue
-                    if inspected is None:
-                        continue
-                    entry, extra = inspected
-                    key = hashlib.sha256(archive_path.encode()).hexdigest()[:24]
-                    self.books[key] = entry
-                    self.parsed[key] = merge_parsed_meta(parse_comic_name(name), extra)
-                    self.items.append([key, name, len(entry.files)])
+                if len(archives) > 1:
+                    arc_sem = asyncio.Semaphore(4)
+
+                    async def _inspect_one(arc_name: str) -> tuple[str, Any]:
+                        arc_path = self.backend.join(path, arc_name)
+                        async with arc_sem:
+                            try:
+                                res_item = await asyncio.to_thread(
+                                    self._inspect_archive, arc_path
+                                )
+                                return arc_path, res_item
+                            except Exception:
+                                return arc_path, "ERROR"
+
+                    arc_results = await asyncio.gather(
+                        *(_inspect_one(name) for name in archives)
+                    )
+                    for name, (archive_path, inspected) in zip(archives, arc_results):
+                        if inspected == "ERROR":
+                            self.errors += 1
+                            continue
+                        if inspected is None:
+                            continue
+                        entry, extra = inspected
+                        key = hashlib.sha256(archive_path.encode()).hexdigest()[:24]
+                        self.books[key] = entry
+                        self.parsed[key] = merge_parsed_meta(parse_comic_name(name), extra)
+                        self.items.append([key, name, len(entry.files)])
+                else:
+                    for name in archives:
+                        archive_path = self.backend.join(path, name)
+                        try:
+                            inspected = await asyncio.to_thread(
+                                self._inspect_archive, archive_path
+                            )
+                        except Exception:
+                            self.errors += 1
+                            continue
+                        if inspected is None:
+                            continue
+                        entry, extra = inspected
+                        key = hashlib.sha256(archive_path.encode()).hexdigest()[:24]
+                        self.books[key] = entry
+                        self.parsed[key] = merge_parsed_meta(parse_comic_name(name), extra)
+                        self.items.append([key, name, len(entry.files)])
 
                 if files:
                     key = hashlib.sha256(path.encode()).hexdigest()[:24]
@@ -363,6 +394,9 @@ class Library:
     def is_key_private(self, _key: str) -> bool:
         return False
 
+    def is_key_shared(self, _key: str) -> bool:
+        return bool(self.is_shared)
+
     def read(self, folder: str, file: str) -> web.Response:
         """Read a single image file from a folder path (legacy helper)."""
         data = self.backend.read_bytes(
@@ -380,6 +414,7 @@ class CompositeLibrary:
         sources: list[tuple[str, bool, Library]],
         display_name: str = "全部书库",
         only_private: bool = False,
+        initial_errors: list[dict[str, str]] | None = None,
     ) -> None:
         self.sources = sources
         self.display_name = display_name
@@ -395,6 +430,8 @@ class CompositeLibrary:
         self.key_lib: dict[str, Library] = {}
         self.path_lib: dict[str, Library] = {}
         self.item_sources: dict[str, dict[str, Any]] = {}
+        self.initial_errors: list[dict[str, str]] = list(initial_errors or [])
+        self.source_errors: list[dict[str, str]] = list(self.initial_errors)
         self.busy = True
         self.last = time.monotonic()
         self.errors = 0
@@ -417,6 +454,10 @@ class CompositeLibrary:
         info = self.item_sources.get(key)
         return bool(info and info.get("is_private"))
 
+    def is_key_shared(self, key: str) -> bool:
+        info = self.item_sources.get(key)
+        return bool(info and info.get("is_shared"))
+
     def disconnect(self) -> None:
         self.closed = True
         for _name, _is_priv, sub in self.sources:
@@ -428,6 +469,7 @@ class CompositeLibrary:
     async def scan(self) -> None:
         self.busy = True
         self.errors = 0
+        self.source_errors = list(self.initial_errors)
         books: dict[str, BookEntry] = {}
         docs: dict[str, str] = {}
         parsed: dict[str, dict[str, Any]] = {}
@@ -436,45 +478,67 @@ class CompositeLibrary:
         path_lib: dict[str, Library] = {}
         item_sources: dict[str, dict[str, Any]] = {}
         seen_keys: set[str] = set()
-        try:
-            for src_name, src_priv, sub in self.sources:
+        sem = asyncio.Semaphore(4)
+
+        def _merge_source(src_name: str, src_priv: bool, sub: Library) -> None:
+            self.errors += sub.errors
+            for item in sub.items:
+                key = item[0]
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                items.append(item)
+                key_lib[key] = sub
+                item_sources[key] = {
+                    "name": src_name,
+                    "is_private": src_priv,
+                    "is_shared": bool(sub.is_shared),
+                }
+                if key in sub.books:
+                    books[key] = sub.books[key]
+                    path_lib[sub.books[key].path] = sub
+                if key in sub.docs:
+                    docs[key] = sub.docs[key]
+                    path_lib[sub.docs[key]] = sub
+                if key in sub.parsed:
+                    parsed[key] = sub.parsed[key]
+            # Publish incrementally so UI populates while remaining sources scan
+            self.books = books
+            self.docs = docs
+            self.parsed = parsed
+            self.items = items
+            self.key_lib = key_lib
+            self.path_lib = path_lib
+            self.item_sources = item_sources
+
+        async def _scan_one(src_name: str, src_priv: bool, sub: Library) -> None:
+            if self.closed:
+                return
+            async with sem:
                 if self.closed:
-                    break
+                    return
                 try:
                     first = await asyncio.wait_for(
                         asyncio.to_thread(sub.folder, sub.path), 15
                     )
                     await sub.scan(first)
-                except Exception:
+                except Exception as exc:
                     self.errors += 1
-                    continue
+                    self.source_errors.append(
+                        {
+                            "name": src_name,
+                            "protocol": sub.protocol,
+                            "path": sub.path,
+                            "error": str(exc).strip() or "存储源读取失败",
+                        }
+                    )
+                    return
+                _merge_source(src_name, src_priv, sub)
 
-                self.errors += sub.errors
-                for item in sub.items:
-                    key = item[0]
-                    if key in seen_keys:
-                        continue
-                    seen_keys.add(key)
-                    items.append(item)
-                    key_lib[key] = sub
-                    item_sources[key] = {"name": src_name, "is_private": src_priv}
-                    if key in sub.books:
-                        books[key] = sub.books[key]
-                        path_lib[sub.books[key].path] = sub
-                    if key in sub.docs:
-                        docs[key] = sub.docs[key]
-                        path_lib[sub.docs[key]] = sub
-                    if key in sub.parsed:
-                        parsed[key] = sub.parsed[key]
-
-                # Publish incrementally so UI populates while remaining sources scan
-                self.books = books
-                self.docs = docs
-                self.parsed = parsed
-                self.items = items
-                self.key_lib = key_lib
-                self.path_lib = path_lib
-                self.item_sources = item_sources
+        try:
+            await asyncio.gather(
+                *(_scan_one(n, p, s) for n, p, s in self.sources)
+            )
         finally:
             self.busy = False
 
