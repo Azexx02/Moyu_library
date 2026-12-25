@@ -2125,7 +2125,6 @@ $("profile").onclick = () => {
   $("settings").showModal();
   loadSessions();
   if (me.admin) {
-    updateAutoHomePreview();
     users({});
     loadAdminLibraries();
     loadTranslateConfig();
@@ -2153,22 +2152,31 @@ $("change").onsubmit = async (e) => {
   }
 };
 
-function updateAutoHomePreview() {
+let userHomeTouched = false;
+function syncSuggestedUserHome() {
+  if (userHomeTouched || $("newuser").dataset.reset) return;
   const baseRoot = (me?.local_roots?.[0] || "/library").replace(/[\\/]+$/, "");
   const nick = $("nickname").value.trim();
-  const el = $("autoHomePreview");
-  if (el) el.textContent = `${baseRoot}/${nick || "<用户名>"}`;
+  $("userHomePath").value = nick ? `${baseRoot}/${nick}` : "";
 }
-$("nickname").addEventListener("input", updateAutoHomePreview);
+$("nickname").addEventListener("input", syncSuggestedUserHome);
+$("userHomePath").addEventListener("input", () => {
+  userHomeTouched = true;
+});
+$("clearUserHome").onclick = () => {
+  $("userHomePath").value = "";
+  userHomeTouched = true;
+  $("userHomePath").focus();
+};
 
 function resetForm() {
   $("newuser").reset();
   $("newuser").dataset.reset = "";
+  userHomeTouched = false;
   $("nickname").readOnly = false;
   $("allowWrap").hidden = false;
-  $("autoHomeWrap").hidden = false;
-  $("autoHome").checked = true;
-  updateAutoHomePreview();
+  $("homePathWrap").hidden = false;
+  $("userHomePath").value = "";
   $("userRoots").hidden = false;
   $("cancelReset").hidden = true;
   $("userSubmit").textContent = "创建普通账号";
@@ -2215,7 +2223,7 @@ async function users(data) {
             $("nickname").value = u.name;
             $("nickname").readOnly = true;
             $("allowWrap").hidden = true;
-            $("autoHomeWrap").hidden = true;
+            $("homePathWrap").hidden = true;
             $("userRoots").hidden = true;
             $("cancelReset").hidden = false;
             $("initial").focus();
@@ -2250,22 +2258,12 @@ $("settings").addEventListener("close", resetForm);
 $("newuser").onsubmit = (e) => {
   e.preventDefault();
   const isReset = !!$("newuser").dataset.reset;
-  const nick = $("nickname").value.trim();
-  const autoHome = !isReset && $("autoHome").checked;
-  if (autoHome) {
-    const baseRoot = (me?.local_roots?.[0] || "/library").replace(/[\\/]+$/, "");
-    const suggestedPath = `${baseRoot}/${nick || "<用户名>"}`;
-    const ok = confirm(
-      `确认创建账号「${nick}」，并为其生成和绑定默认目录「${suggestedPath}」？\n（若不想生成目录，请先取消勾选该项后再提交）`
-    );
-    if (!ok) return;
-  }
   users({
     action: isReset ? "reset" : "create",
     name: $("nickname").value,
     pw: $("initial").value,
     editor: $("allow").checked,
-    auto_home: autoHome,
+    home_path: isReset ? "" : $("userHomePath").value.trim(),
     local_roots: $("userRoots").value.trim(),
   });
 };

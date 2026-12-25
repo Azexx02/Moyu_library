@@ -796,6 +796,38 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((self.local_root / "bob").exists())
         await self._api("/connect", {"library_id": "env:admin-home"}, 400)
 
+        # Custom home_path inside local_roots works; outside local_roots fails without creating user
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        await self._api(
+            "/admin",
+            {
+                "action": "create",
+                "name": "baduser",
+                "pw": "bad-password-1",
+                "home_path": str(self.folder / "outside_dir"),
+            },
+            400,
+        )
+        all_after_bad = await self._api("/admin", {})
+        self.assertFalse(any(u["name"] == "baduser" for u in all_after_bad["users"]))
+
+        custom_carol = self.local_root / "custom_carol_books"
+        await self._api(
+            "/admin",
+            {
+                "action": "create",
+                "name": "carol",
+                "pw": "carol-password-1",
+                "home_path": str(custom_carol),
+            },
+        )
+        self.assertTrue(custom_carol.is_dir())
+        await self._api("/exit", {})
+        carol_info = await self._api("/signin", {"name": "carol", "pw": "carol-password-1"})
+        carol_home = next(x for x in carol_info["libraries"] if x["name"] == "我的书库")
+        self.assertEqual(carol_home["path"], str(custom_carol.resolve()))
+
         # 8. Changing normal password rejects matching private pw, preserves private login
         await self._api("/exit", {})
         await self._api("/signin", {"name": "alice", "pw": "alice-normal"})

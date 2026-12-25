@@ -362,7 +362,10 @@
         <input type="password" id="initial" autocomplete="new-password" required placeholder="初始密码" maxlength="256">
         <input id="userRoots" placeholder="可选：限定本地目录（留空按默认策略，默认禁止本地访问）" maxlength="500">
         <label class="check" id="allowWrap"><input type="checkbox" id="allow">允许编辑并同步文件</label>
-        <label class="check" id="autoHomeWrap"><input type="checkbox" id="autoHome" checked>默认生成并绑定「我的书库」目录（<span id="autoHomePreview">/library/&lt;用户名&gt;</span>）</label>
+        <div id="homePathWrap" class="bar">
+          <input id="userHomePath" placeholder="默认书库目录（自动填 /library/&lt;用户名&gt;，可改或清空）" maxlength="500" spellcheck="false">
+          <button type="button" id="clearUserHome">清空</button>
+        </div>
         <div class="bar formActions">
           <button type="button" id="cancelReset" hidden>取消重置</button>
           <button id="userSubmit">创建普通账号</button>

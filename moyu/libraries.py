@@ -538,16 +538,23 @@ class LibrarySourceService:
         self.db.execute("DELETE FROM libraries WHERE id = ?", (lib_id,))
         self.db.commit()
 
-    def create_default_home_for_user(self, username: str) -> dict[str, Any] | None:
+    def create_default_home_for_user(
+        self, username: str, custom_path: str | None = None
+    ) -> dict[str, Any] | None:
         """Create and bind a default local ``我的书库`` directory for a new user."""
         if not self.config.local_roots:
             return None
         if not _SAFE_USER_RE.match(username) or username in (".", ".."):
             return None
-        target = (self.config.local_roots[0] / username).resolve()
-        root = self.config.local_roots[0].resolve()
-        if not target.is_relative_to(root):
-            return None
+        if custom_path and custom_path.strip():
+            target = validate_library_local_path(
+                custom_path.strip(), self.config.local_roots, allow_missing=True
+            )
+        else:
+            target = (self.config.local_roots[0] / username).resolve()
+            root = self.config.local_roots[0].resolve()
+            if not target.is_relative_to(root):
+                return None
         try:
             target.mkdir(parents=True, exist_ok=True)
         except OSError:

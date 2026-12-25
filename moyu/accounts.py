@@ -547,6 +547,16 @@ class AccountService:
                 raw_roots = str(payload.get("local_roots", "")).strip()
                 if len(raw_roots) > 500 or "\x00" in raw_roots:
                     return fail("本地目录权限配置过长或无效。")
+                raw_home_path = str(payload.get("home_path", "")).strip()
+                if raw_home_path:
+                    from moyu.libraries import validate_library_local_path
+
+                    try:
+                        validate_library_local_path(
+                            raw_home_path, self.config.local_roots, allow_missing=True
+                        )
+                    except ValueError as exc:
+                        return fail(str(exc), 400)
                 salt = os.urandom(16)
                 async with self.auth_limit:
                     verifier, _ = await asyncio.to_thread(
@@ -568,7 +578,11 @@ class AccountService:
                     ),
                 )
                 self.db.commit()
-                if payload.get("auto_home") and self.library_sources is not None:
+                if raw_home_path and self.library_sources is not None:
+                    self.library_sources.create_default_home_for_user(
+                        name, custom_path=raw_home_path
+                    )
+                elif payload.get("auto_home") and self.library_sources is not None:
                     self.library_sources.create_default_home_for_user(name)
             elif action in ("active", "editor", "admin", "reset", "delete", "roots"):
                 if not self.get_user(name):

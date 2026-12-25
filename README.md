@@ -61,18 +61,20 @@ docker compose up -d
 - **默认不启用内置 TLS / 自签名证书**：服务直接以 HTTP 提供，适合放在 Nginx/Caddy 等 HTTPS 反向代理之后。反向代理需设置 `MOYU_TRUST_PROXY=true`，并传递 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto`；登录、上传等 POST 请求依赖这些头完成同源校验。Nginx 还需将 `client_max_body_size` 调整到至少 `64m`。
 - **需要应用直接提供 HTTPS**：设置 `MOYU_TLS_ENABLED=true`，首次启动会自动生成自签名证书（可用 `MOYU_CERT_SANS` 添加局域网 IP 或域名）。默认的 HTTP 模式只建议在内网使用，或置于反向代理之后，不要把 8443 端口直接暴露到公网。
 - **本地目录、网页新建子目录与多用户隔离**：
-  - `MOYU_LOCAL_ROOTS` 是容器内的**全局根目录上限**（可挂载任意多个宿主机目录并支持 `名称=路径` 标签）：
+  - `MOYU_LOCAL_ROOTS` 是容器内的**全局根目录上限**（默认保持 `/library` 即可；只有挂到 `/library` 以外路径时才需追加逗号分隔）：
     ```yaml
     volumes:
       - moyu_data:/var/lib/moyu
-      - /mnt/disk1/comics:/library/comics
-      - /mnt/disk2/docs:/library/docs
+      - /book:/library/admin                 # 管理员默认「我的书库」
+      - /data/alice:/library/alice           # 普通用户专属书库
+      - /vol2/public_comics:/library/shared/comics:ro
+      - /vol3/public_docs:/library/shared/docs:ro
     ```
     ```dotenv
-    MOYU_LOCAL_ROOTS=漫画库=/library/comics,文档库=/library/docs
+    MOYU_LOCAL_ROOTS=/library
     ```
   - **网页端浏览与新建目录 / 统一书库源管理**：
-    - 管理员可在「管理 → 书库与目录管理」中登记公共书库、某用户专属书库（本地目录、SMB、WebDAV 统一支持）。新建普通用户时可勾选「自动创建并绑定『我的书库』目录」。
+    - 管理员可在「管理 → 书库与目录管理」中登记公共书库、某用户专属书库（本地目录、SMB、WebDAV 统一支持）。新建普通用户时会自动建议并填入默认目录 **`/library/<用户名>`**，提交前可直接修改路径或点击「清空」取消生成。
     - 若登记的容器内路径尚未挂载，界面会显示**「待挂载」**并给出可直接复制的 `- /宿主机路径:/容器路径` Docker 映射行；挂载并重启容器后自动变为**「已就绪」**。
     - 选择「本地目录」后点击 **`浏览子目录`** 可逐层进入；有编辑/管理权限的账号可点击 **`＋ 新建目录`** 直接在网页端创建子目录。
     - 已登记的普通书库（如「我的书库」「公共漫画」「公共文档」）在书房左侧栏可直接**一键无缝切换**，无需断开重连。
