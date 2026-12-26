@@ -13,7 +13,8 @@ data
 wheels
 tests
 deploy
-scripts
+scripts/*
+!scripts/prefetch_onnx_models.py
 library
 *.md
 SHA256SUMS
