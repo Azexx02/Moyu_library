@@ -66,15 +66,28 @@ function pageImgUrl(key, pageNum) {
       (bust ? "&_v=" + bust : "")
     );
   }
-  return "/image/" + key + "/" + pageNum + (opts.imgQuality === "orig" ? "" : "?opt=1");
+  const safePage = book && book[0] === key ? Math.min(pageNum, book[2]) : pageNum;
+  return "/image/" + key + "/" + safePage + (opts.imgQuality === "orig" ? "" : "?opt=1");
 }
 
 function getBookVariants(key) {
   return Array.isArray(bookVariants[key]) ? bookVariants[key] : [];
 }
 
-function getReadyVariants(key) {
-  return getBookVariants(key).filter((v) => v.done_pages > 0);
+function getReadyBakedVariants(key) {
+  return getBookVariants(key).filter((v) => v.render_mode !== "bubble" && v.done_pages > 0);
+}
+
+function getActiveVariantObj() {
+  if (!book || !activeVariant) return null;
+  return getBookVariants(book[0]).find((v) => v.lang === activeVariant) || null;
+}
+
+function currentBookTotal() {
+  if (!book) return 0;
+  const v = getActiveVariantObj();
+  if (v && v.render_mode === "uploaded" && v.total_pages > 0) return v.total_pages;
+  return book[2];
 }
 
 function getStoredBookLang(key) {
@@ -578,7 +591,7 @@ function info(b) {
   const found = raw.match(/^(?:\([^)]*\)\s*)?[\[【]([^\]】]+)[\]】]\s*(.+)$/);
   const parsed = parsedMeta[b[0]] || {};
   const origLang = meta.lang || parsed.lang || "";
-  const readyLangs = getReadyVariants(b[0]).map((v) => v.lang);
+  const readyLangs = getReadyBakedVariants(b[0]).map((v) => v.lang);
   const langs = readyLangs.length
     ? [...new Set([origLang || "原版", ...readyLangs])]
     : origLang
@@ -1455,9 +1468,17 @@ function renderDetailVariants() {
   const key = detail[0];
   const m = info(detail);
   const vars = getBookVariants(key);
-  const readyLangs = new Set(vars.filter((v) => v.done_pages > 0).map((v) => v.lang));
-  if (selectedDetailLang && !vars.some((v) => v.lang === selectedDetailLang)) {
+  const bakedVars = vars.filter((v) => v.render_mode !== "bubble");
+  const pretransVars = vars.filter((v) => v.render_mode === "bubble");
+  const readyBakedLangs = new Set(
+    bakedVars.filter((v) => v.done_pages > 0).map((v) => v.lang)
+  );
+  if (selectedDetailLang && !bakedVars.some((v) => v.lang === selectedDetailLang)) {
     selectedDetailLang = "";
+  }
+
+  if ($("openUploadVarBtn")) {
+    $("openUploadVarBtn").hidden = !(me?.admin || me?.editor || !isSharedItem(key));
   }
 
   pills.replaceChildren();
@@ -1474,41 +1495,121 @@ function renderDetailVariants() {
   };
   pills.append(origBtn);
 
-  for (const v of vars) {
+  for (const v of bakedVars) {
+    const label =
+      v.render_mode === "uploaded"
+        ? `${v.lang} · 已上传 (${v.total_pages}页)`
+        : `${v.lang} · ${variantStatusLabel(v)}`;
     const btn = make(
       "button",
       "variantPill" + (selectedDetailLang === v.lang ? " active" : ""),
-      `${v.lang} · ${variantStatusLabel(v)}`
+      label
     );
     btn.type = "button";
     btn.onclick = () => {
       selectedDetailLang = v.lang;
-      if (readyLangs.has(v.lang)) setStoredBookLang(key, v.lang);
+      if (readyBakedLangs.has(v.lang)) setStoredBookLang(key, v.lang);
       renderDetailVariants();
     };
     pills.append(btn);
   }
 
-  const selVar = vars.find((v) => v.lang === selectedDetailLang);
+  const selVar = bakedVars.find((v) => v.lang === selectedDetailLang);
   if (!selVar) {
     actions.hidden = true;
   } else {
     actions.hidden = false;
-    const lamaTxt = selVar.use_lama ? "LaMa 整页擦字" : "底色填充";
-    const errTxt = selVar.error ? ` · ${selVar.error}` : "";
-    $("variantStatusText").textContent = `${selVar.lang} · ${variantStatusLabel(selVar)} · ${lamaTxt}${errTxt}`;
-    $("variantPauseBtn").hidden = !(selVar.status === "running" || selVar.status === "queued");
-    $("variantResumeBtn").hidden = !(selVar.status === "paused" || selVar.status === "failed");
+    const isUploaded = selVar.render_mode === "uploaded";
+    const statusText = isUploaded
+      ? `${selVar.lang} · 用户上传版本（${selVar.total_pages} 页）`
+      : `${selVar.lang} · ${variantStatusLabel(selVar)} · ${
+          selVar.use_lama ? "LaMa 整页擦字 + 嵌字" : "底色填充 + 嵌字"
+        }${selVar.error ? ` · ${selVar.error}` : ""}`;
+    $("variantStatusText").textContent = statusText;
+    $("variantPauseBtn").hidden =
+      isUploaded || !(selVar.status === "running" || selVar.status === "queued");
+    $("variantResumeBtn").hidden =
+      isUploaded || !(selVar.status === "paused" || selVar.status === "failed");
+    if ($("variantRebakeAllBtn")) {
+      $("variantRebakeAllBtn").hidden =
+        isUploaded ||
+        selVar.done_pages <= 0 ||
+        selVar.status === "running" ||
+        selVar.status === "queued";
+    }
     $("variantExportBtn").hidden = selVar.done_pages <= 0;
     $("variantDeleteBtn").hidden = false;
   }
-  const hasReady = readyLangs.size > 0;
-  $("resumeBook").textContent =
-    selectedDetailLang && readyLangs.has(selectedDetailLang)
-      ? `用 ${selectedDetailLang} 阅读`
-      : progress[key]
-        ? "继续阅读"
-        : "开始阅读";
+
+  const preList = $("pretransList");
+  if (preList) {
+    preList.replaceChildren();
+    if (!pretransVars.length) {
+      preList.hidden = true;
+    } else {
+      preList.hidden = false;
+      for (const v of pretransVars) {
+        const row = make("div", "pretransRow");
+        const statusMsg =
+          v.status === "done"
+            ? `已预翻译（${v.lang} · ${v.done_pages}/${v.total_pages} 页）— 进入漫画点击「翻译」即可直接使用`
+            : `后台预翻译（${v.lang} · ${variantStatusLabel(v)}）${v.error ? " · " + v.error : ""}`;
+        row.append(make("small", "", statusMsg));
+        if (v.status === "running" || v.status === "queued") {
+          const pauseBtn = make("button", "", "暂停");
+          pauseBtn.type = "button";
+          pauseBtn.onclick = async () => {
+            await request("/variants/" + key + "/pause", { lang: v.lang });
+            await refreshDetailVariants();
+          };
+          row.append(pauseBtn);
+        }
+        if (v.status === "paused" || v.status === "failed") {
+          const resumeBtn = make("button", "", "继续");
+          resumeBtn.type = "button";
+          resumeBtn.onclick = async () => {
+            await request("/variants/" + key + "/start", {
+              lang: v.lang,
+              render_mode: "bubble",
+              use_lama: false,
+            });
+            await refreshDetailVariants();
+          };
+          row.append(resumeBtn);
+        }
+        if (v.done_pages > 0) {
+          const upgradeBtn = make("button", "", "生成 LaMa 嵌字版");
+          upgradeBtn.type = "button";
+          upgradeBtn.onclick = async () => {
+            await request("/variants/" + key + "/start", {
+              lang: v.lang,
+              render_mode: "lama",
+              use_lama: lastLamaReady,
+            });
+            selectedDetailLang = v.lang;
+            await refreshDetailVariants();
+          };
+          row.append(upgradeBtn);
+        }
+        const clearBtn = make("button", "dangerBtn", "清除记录");
+        clearBtn.type = "button";
+        clearBtn.onclick = async () => {
+          if (!confirm(`确认清除「${v.lang}」预翻译任务记录？已写入的翻译缓存会保留。`)) return;
+          await request("/variants/" + key + "/delete", { lang: v.lang });
+          await refreshDetailVariants();
+        };
+        row.append(clearBtn);
+        preList.append(row);
+      }
+    }
+  }
+
+  const hasReady = readyBakedLangs.size > 0;
+  if (selectedDetailLang && readyBakedLangs.has(selectedDetailLang)) {
+    $("resumeBook").textContent = `用 ${selectedDetailLang} 阅读`;
+  } else {
+    $("resumeBook").textContent = progress[key] ? "继续阅读" : "开始阅读";
+  }
   if (hasReady) {
     const langText = m.langs?.length ? m.langs.join(" / ") : m.lang;
     $("byline").textContent =
@@ -1557,6 +1658,26 @@ $("favDetailBtn").onclick = () => detail && toggleFavorite(detail[0]);
 $("privDetailBtn").onclick = () =>
   detail && toggleItemsPrivate([detail[0]], !privateItems.has(detail[0]));
 
+function syncBakeModeFields() {
+  const mode = $("bakeMode")?.value || "bubble";
+  const isLama = mode === "lama";
+  if ($("bakeUseLamaWrap")) $("bakeUseLamaWrap").hidden = !isLama;
+  if ($("bakeSubmitBtn")) {
+    $("bakeSubmitBtn").textContent = isLama ? "开始后台精译" : "开始整本预翻译";
+  }
+  if ($("bakeLamaHint")) {
+    if (!isLama) {
+      $("bakeLamaHint").textContent =
+        "整本预翻译会直接写入翻译缓存，不生成新语言版本；进漫画后点「翻译」或开启「自动译」即可直接使用。";
+    } else {
+      $("bakeLamaHint").textContent = lastLamaReady
+        ? "已检测到 LaMa 模型，会自动复用已有翻译缓存执行整页擦字与嵌字，生成独立语言版本。"
+        : "尚未下载 LaMa 模型（206 MB），可取消勾选先用底色填充模式，或前往「管理中心 → 翻译与日志」下载。";
+    }
+  }
+}
+if ($("bakeMode")) $("bakeMode").onchange = syncBakeModeFields;
+
 $("openBakeBtn").onclick = async () => {
   if (!detail) return;
   $("bakeError").textContent = "";
@@ -1567,10 +1688,9 @@ $("openBakeBtn").onclick = async () => {
   } catch {
     $("bakeLang").value = "简体中文";
   }
+  if ($("bakeMode")) $("bakeMode").value = lastLamaReady ? "lama" : "bubble";
   $("bakeUseLama").checked = lastLamaReady;
-  $("bakeLamaHint").textContent = lastLamaReady
-    ? "已检测到 LaMa 模型，批处理完成后会自动释放内存。"
-    : "尚未下载 LaMa 模型（206 MB），可取消勾选先用底色填充模式，或前往「管理中心 → 翻译与日志」下载。";
+  syncBakeModeFields();
   $("bakeDialog").showModal();
 };
 $("cancelBake").onclick = () => $("bakeDialog").close();
@@ -1579,12 +1699,14 @@ $("bakeForm").onsubmit = async (e) => {
   if (!detail) return;
   const lang = $("bakeLang").value.trim();
   if (!lang) return;
+  const renderMode = $("bakeMode")?.value || "lama";
   try {
     await request("/variants/" + detail[0] + "/start", {
       lang,
-      use_lama: $("bakeUseLama").checked,
+      render_mode: renderMode,
+      use_lama: renderMode === "lama" && $("bakeUseLama").checked,
     });
-    selectedDetailLang = lang;
+    if (renderMode === "lama") selectedDetailLang = lang;
     $("bakeDialog").close();
     await refreshDetailVariants();
   } catch (err) {
@@ -1601,10 +1723,114 @@ $("variantResumeBtn").onclick = async () => {
   const sel = getBookVariants(detail[0]).find((v) => v.lang === selectedDetailLang);
   await request("/variants/" + detail[0] + "/start", {
     lang: selectedDetailLang,
+    render_mode: sel?.render_mode || "lama",
     use_lama: sel ? sel.use_lama : lastLamaReady,
   });
   await refreshDetailVariants();
 };
+function syncRebuildVarFields() {
+  const mode = $("rebuildVarMode")?.value || "changed";
+  const skipTypeset = mode === "retranslate";
+  if ($("rebuildUseLamaWrap")) $("rebuildUseLamaWrap").hidden = skipTypeset;
+  const hints = {
+    changed: "仅比对最新译文缓存与已嵌字页面，只重新生成有修改或缺失的页，不重复调用 OCR 或翻译 API。",
+    retypeset: "复用现有译文缓存（含手动校对），清理旧嵌字图并在后台整本重新擦字嵌字，不重复调用 API。",
+    retranslate: "忽略旧缓存重新调用 OCR + 翻译并更新共享缓存，不覆盖现有嵌字图；后续可再选「仅重嵌修改页」。",
+    retranslate_bake: "忽略旧缓存重新翻译全本并立即重新擦字嵌字，会覆盖现有译文缓存和嵌字图。",
+  };
+  if ($("rebuildVarHint")) $("rebuildVarHint").textContent = hints[mode] || "";
+}
+if ($("rebuildVarMode")) $("rebuildVarMode").onchange = syncRebuildVarFields;
+
+if ($("variantRebakeAllBtn")) {
+  $("variantRebakeAllBtn").onclick = () => {
+    if (!detail || !selectedDetailLang) return;
+    const sel = getBookVariants(detail[0]).find((v) => v.lang === selectedDetailLang);
+    if (!sel || sel.render_mode !== "lama") return;
+    $("rebuildVarError").textContent = "";
+    $("rebuildVarTarget").textContent = `目标版本：${selectedDetailLang}`;
+    $("rebuildVarMode").value = "changed";
+    $("rebuildUseLama").checked = !!sel.use_lama;
+    syncRebuildVarFields();
+    $("rebuildVariantDialog").showModal();
+  };
+}
+if ($("cancelRebuildVar")) {
+  $("cancelRebuildVar").onclick = () => $("rebuildVariantDialog").close();
+}
+if ($("rebuildVariantForm")) {
+  $("rebuildVariantForm").onsubmit = async (e) => {
+    e.preventDefault();
+    if (!detail || !selectedDetailLang) return;
+    const mode = $("rebuildVarMode").value || "changed";
+    const btn = $("confirmRebuildVarBtn");
+    btn.disabled = true;
+    $("rebuildVarError").textContent = "";
+    try {
+      const res = await request("/variants/" + detail[0] + "/start", {
+        lang: selectedDetailLang,
+        render_mode: "lama",
+        use_lama: $("rebuildUseLama").checked,
+        rebuild_mode: mode,
+      });
+      $("rebuildVariantDialog").close();
+      await refreshDetailVariants();
+      if (mode === "changed" && res.changed_pages === 0) {
+        alert("未检测到已修改的译文页，无需重新嵌字。");
+      }
+    } catch (err) {
+      $("rebuildVarError").textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+if ($("openUploadVarBtn")) {
+  $("openUploadVarBtn").onclick = () => {
+    if (!detail) return;
+    $("uploadVarError").textContent = "";
+    $("uploadVarLang").value = "";
+    $("uploadVarFile").value = "";
+    $("uploadVariantDialog").showModal();
+  };
+}
+if ($("cancelUploadVar")) {
+  $("cancelUploadVar").onclick = () => $("uploadVariantDialog").close();
+}
+if ($("uploadVariantForm")) {
+  $("uploadVariantForm").onsubmit = async (e) => {
+    e.preventDefault();
+    if (!detail) return;
+    const lang = $("uploadVarLang").value.trim();
+    const file = $("uploadVarFile").files?.[0];
+    if (!lang || !file) return;
+    const btn = $("uploadVarSubmitBtn");
+    btn.disabled = true;
+    $("uploadVarError").textContent = "";
+    try {
+      const fd = new FormData();
+      fd.append("lang", lang);
+      fd.append("file", file);
+      const resp = await fetch("/variants/" + detail[0] + "/upload", {
+        method: "POST",
+        headers: { "X-Moyu": "1" },
+        body: fd,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.error || "上传失败，请重试。");
+      }
+      selectedDetailLang = lang;
+      setStoredBookLang(detail[0], lang);
+      $("uploadVariantDialog").close();
+      await refreshDetailVariants();
+    } catch (err) {
+      $("uploadVarError").textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
 $("variantExportBtn").onclick = () => {
   if (!detail || !selectedDetailLang) return;
   location.href = `/variants/${detail[0]}/export?lang=${encodeURIComponent(selectedDetailLang)}`;
@@ -1621,8 +1847,8 @@ $("variantDeleteBtn").onclick = async () => {
 function showDetail(b) {
   detail = b;
   const savedLang = getStoredBookLang(b[0]);
-  const vars = getBookVariants(b[0]);
-  selectedDetailLang = vars.some((v) => v.lang === savedLang) ? savedLang : "";
+  const bakedVars = getBookVariants(b[0]).filter((v) => v.render_mode !== "bubble");
+  selectedDetailLang = bakedVars.some((v) => v.lang === savedLang) ? savedLang : "";
   listOffset = scrollY;
   history.pushState({ detail: true }, "", "#details");
   $("browse").hidden = true;
@@ -1646,6 +1872,8 @@ function closeDetail() {
   if ($("gallery").open) $("gallery").close();
   if ($("editMeta").open) $("editMeta").close();
   if ($("bakeDialog").open) $("bakeDialog").close();
+  if ($("uploadVariantDialog")?.open) $("uploadVariantDialog").close();
+  if ($("rebuildVariantDialog")?.open) $("rebuildVariantDialog").close();
   draw();
   window.scrollTo(0, listOffset);
 }
@@ -1653,9 +1881,9 @@ function closeDetail() {
 function readDetail(n) {
   detailOffset = scrollY;
   $("details").hidden = true;
-  const readyVars = getReadyVariants(detail[0]);
+  const readyBaked = getReadyBakedVariants(detail[0]);
   const useLang =
-    selectedDetailLang && readyVars.some((v) => v.lang === selectedDetailLang)
+    selectedDetailLang && readyBaked.some((v) => v.lang === selectedDetailLang)
       ? selectedDetailLang
       : "";
   openBook(detail, n, useLang);
@@ -1804,13 +2032,13 @@ $("search").oninput = $("sort").onchange = () => {
 
 /* Comic Reader: Webtoon, Double-page offset, Preload, Bookmarks, Multi-engine Translation */
 function transKey(bookKey, pageNum) {
-  return bookKey + ":" + pageNum;
+  return activeVariant ? `${bookKey}:v:${activeVariant}:${pageNum}` : `${bookKey}:${pageNum}`;
 }
 
 function getVisiblePages() {
   if (!book) return [];
   if (opts.webtoon) return [page];
-  const [, , total] = book;
+  const total = currentBookTotal();
   if (!opts.spread) return [page];
   if (opts.offset && page === 1) return [1];
   const end = Math.min(total, page + 1);
@@ -1849,11 +2077,11 @@ function setTransStatus(msg, autoClearMs = 0) {
 function updateTransButtons() {
   if (!book) return;
   const pages = getVisiblePages();
-  const isBaked = !!activeVariant;
-  const hasAny = !isBaked && pages.some((i) => pageTranslations.has(transKey(book[0], i)));
+  const isVariant = !!activeVariant;
+  const hasAny = !isVariant && pages.some((i) => pageTranslations.has(transKey(book[0], i)));
   const mode = getTransMode();
 
-  const readyVars = getReadyVariants(book[0]);
+  const readyVars = getReadyBakedVariants(book[0]);
   const langSel = $("readerLangSelect");
   if (langSel) {
     langSel.hidden = !readyVars.length;
@@ -1869,14 +2097,17 @@ function updateTransButtons() {
     }
   }
 
-  const peeking = isBaked && pages.some((p) => peekOriginalPages.has(p));
-  $("peekOrigBtn").hidden = !isBaked;
+  const isUploaded = isVariant && getActiveVariantObj()?.render_mode === "uploaded";
+  const canPeek = isVariant && pages.some((p) => p <= book[2]);
+  const peeking = canPeek && pages.some((p) => peekOriginalPages.has(p));
+  $("peekOrigBtn").hidden = !canPeek;
   $("peekOrigBtn").textContent = peeking ? "回译页" : "看原页";
   $("peekOrigBtn").classList.toggle("active", peeking);
-  $("rebakePageBtn").hidden = !isBaked;
+  if ($("editVariantPageBtn")) $("editVariantPageBtn").hidden = !isVariant || isUploaded;
+  $("rebakePageBtn").hidden = !isVariant || isUploaded;
 
-  $("translatePageBtn").hidden = isBaked;
-  $("autoTranslateBtn").hidden = isBaked;
+  $("translatePageBtn").hidden = isVariant;
+  $("autoTranslateBtn").hidden = isVariant;
   $("translatePageBtn").classList.toggle("active", hasAny && showTranslation && !autoTranslate);
   $("autoTranslateBtn").classList.toggle("active", autoTranslate);
   $("autoTranslateBtn").textContent = autoTranslate ? "自动译:开" : "自动译";
@@ -1897,6 +2128,9 @@ $("readerLangSelect").onchange = () => {
   preloadPool.clear();
   autoTranslate = false;
   cancelAutoTranslateQueue();
+  const total = currentBookTotal();
+  $("range").max = total;
+  page = Math.max(1, Math.min(page, total));
   show(page);
 };
 
@@ -1915,6 +2149,91 @@ function togglePeekOriginal() {
 }
 $("peekOrigBtn").onclick = togglePeekOriginal;
 
+let editingVariantPage = 0;
+let editingVariantLang = "";
+let editingVariantBlocks = [];
+
+if ($("editVariantPageBtn")) {
+  $("editVariantPageBtn").onclick = async () => {
+    if (!book || !activeVariant) return;
+    if (getActiveVariantObj()?.render_mode === "uploaded") return;
+    const p = page;
+    const lang = activeVariant;
+    editingVariantPage = p;
+    editingVariantLang = lang;
+    editingVariantBlocks = [];
+    $("variantEditError").textContent = "";
+    const list = $("variantEditList");
+    list.replaceChildren();
+    try {
+      const res = await request(
+        `/variants/${book[0]}/${p}/blocks?lang=${encodeURIComponent(lang)}`
+      );
+      const blocks = Array.isArray(res.blocks) ? res.blocks : [];
+      editingVariantBlocks = blocks;
+      if (!blocks.length) {
+        list.append(make("small", "metaHint", "当前页暂无可校对的文字气泡，可先点「重译此页」。"));
+      } else {
+        for (const [idx, blk] of blocks.entries()) {
+          const item = make("div", "variantEditItem");
+          const lbl = make("label", "", blk.orig ? `原文：${blk.orig}` : `气泡 ${idx + 1}`);
+          const inp = make("input");
+          inp.type = "text";
+          inp.value = blk.trans || "";
+          inp.dataset.idx = String(idx);
+          inp.placeholder = "留空可删除此气泡";
+          item.append(lbl, inp);
+          list.append(item);
+        }
+      }
+      $("variantEditDialog").showModal();
+    } catch (err) {
+      setTransStatus("读取气泡失败：" + err.message, 4500);
+    }
+  };
+}
+if ($("cancelVariantEdit")) {
+  $("cancelVariantEdit").onclick = () => $("variantEditDialog").close();
+}
+if ($("variantEditForm")) {
+  $("variantEditForm").onsubmit = async (e) => {
+    e.preventDefault();
+    if (!book || !editingVariantLang || !editingVariantPage) return;
+    const btn = $("saveVariantEditBtn");
+    btn.disabled = true;
+    $("variantEditError").textContent = "";
+    const inputs = $("variantEditList").querySelectorAll("input[data-idx]");
+    const updated = [];
+    for (const inp of inputs) {
+      const idx = Number(inp.dataset.idx);
+      const base = editingVariantBlocks[idx];
+      if (!base) continue;
+      const trans = inp.value.trim();
+      if (!trans) continue;
+      updated.push({ ...base, trans });
+    }
+    try {
+      await request(`/variants/${book[0]}/${editingVariantPage}/rebake`, {
+        lang: editingVariantLang,
+        blocks: updated,
+      });
+      peekOriginalPages.delete(editingVariantPage);
+      variantBust.set(transKey(book[0], editingVariantPage), String(Date.now()));
+      const wrap = $("pages").querySelector(`.pageWrap[data-page="${editingVariantPage}"]`);
+      const img = wrap?.querySelector("img");
+      if (img) img.src = pageImgUrl(book[0], editingVariantPage);
+      preloadPool.clear();
+      $("variantEditDialog").close();
+      setTransStatus("已保存校对并重嵌此页", 2500);
+    } catch (err) {
+      $("variantEditError").textContent = err.message;
+    } finally {
+      btn.disabled = false;
+      updateTransButtons();
+    }
+  };
+}
+
 $("rebakePageBtn").onclick = async () => {
   if (!book || !activeVariant) return;
   const btn = $("rebakePageBtn");
@@ -1924,8 +2243,8 @@ $("rebakePageBtn").onclick = async () => {
   try {
     for (const p of pages) {
       await request(`/variants/${book[0]}/${p}/rebake`, { lang: activeVariant });
-      variantBust.set(transKey(book[0], p), String(Date.now()));
       peekOriginalPages.delete(p);
+      variantBust.set(transKey(book[0], p), String(Date.now()));
       const wrap = $("pages").querySelector(`.pageWrap[data-page="${p}"]`);
       const img = wrap?.querySelector("img");
       if (img) img.src = pageImgUrl(book[0], p);
@@ -1951,10 +2270,13 @@ async function editTranslationBlock(key, pageNum, idx) {
     .map((b, j) => (j === idx ? { ...b, trans: edited.trim() } : b))
     .filter((b) => b.trans);
   try {
-    const res = await request("/translate/" + key + "/" + pageNum + "/save", { blocks: updated });
+    const res = await request("/translate/" + key + "/" + pageNum + "/save", {
+      blocks: updated,
+    });
+    const savedBlocks = res.blocks || [];
     pageTranslations.set(transKey(key, pageNum), {
       mode: "blocks",
-      blocks: res.blocks || [],
+      blocks: savedBlocks,
       image: "",
     });
     const wrap = $("pages").querySelector(`.pageWrap[data-page="${pageNum}"]`);
@@ -2493,7 +2815,7 @@ $("pretranslateBtn").onclick = async () => {
 function openBook(b, n, forceLang = null) {
   $("back").textContent = detail ? "‹ 详情" : "‹ 返回书库";
   book = b;
-  const readyVars = getReadyVariants(b[0]);
+  const readyVars = getReadyBakedVariants(b[0]);
   if (forceLang !== null) {
     activeVariant = forceLang && readyVars.some((v) => v.lang === forceLang) ? forceLang : "";
   } else {
@@ -2507,7 +2829,7 @@ function openBook(b, n, forceLang = null) {
   $("transPanel").hidden = true;
   currentBookmarks = [];
   $("title").textContent = info(b).title;
-  $("range").max = b[2];
+  $("range").max = currentBookTotal();
   $("reader").hidden = false;
   $("readerPanel").hidden = true;
   $("displayBtn").classList.remove("active");
@@ -2537,6 +2859,7 @@ function closeBook() {
   $("reader").hidden = true;
   document.body.style.overflow = "";
   $("pages").replaceChildren();
+  if ($("variantEditDialog")?.open) $("variantEditDialog").close();
   if (document.fullscreenElement) document.exitFullscreen();
   draw();
 }
@@ -2558,7 +2881,8 @@ $("back").onclick = () => history.back();
 function showWebtoon(n) {
   cleanupWebtoonObserver();
   peekOriginalPages.clear();
-  const [key, , total] = book;
+  const key = book[0];
+  const total = currentBookTotal();
   page = Math.max(1, Math.min(n, total));
   $("range").value = page;
   $("num").textContent = page + " / " + total;
@@ -2607,7 +2931,7 @@ function showWebtoon(n) {
           saveProgress(key, page);
           updateBookmarkButton();
           updateTransButtons();
-          ensureAutoTranslateForVisible();
+          if (!activeVariant) ensureAutoTranslateForVisible();
         }
       }
     },
@@ -2628,7 +2952,8 @@ function show(n) {
   }
   cleanupWebtoonObserver();
   peekOriginalPages.clear();
-  const [key, , total] = book;
+  const key = book[0];
+  const total = currentBookTotal();
   page = Math.max(1, Math.min(n, total));
   const pages = getVisiblePages();
   const end = pages[pages.length - 1];
@@ -2674,7 +2999,7 @@ function show(n) {
   preloadAround(key, total, page, end);
   updateBookmarkButton();
   updateTransButtons();
-  ensureAutoTranslateForVisible();
+  if (!activeVariant) ensureAutoTranslateForVisible();
 }
 
 function turn(delta) {

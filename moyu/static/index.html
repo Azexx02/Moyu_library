@@ -221,10 +221,11 @@
         <div class="heading">
           <div>
             <h2>多语言精译版本</h2>
-            <small id="variantHint">原文件只读保护；后台整本精译使用 LaMa 整页擦字 + 自适应横/竖排嵌字。</small>
+            <small id="variantHint">原文件只读保护；嵌字精译生成独立多语言版本，整本预翻译直接写入翻译缓存，进漫画点「翻译」即刻复用。</small>
           </div>
           <div class="variantHeadActions">
-            <button type="button" id="openBakeBtn">后台精译整本</button>
+            <button type="button" id="openUploadVarBtn">上传语言版</button>
+            <button type="button" id="openBakeBtn">后台翻译 / 精译</button>
           </div>
         </div>
         <div id="variantPills" class="variantPills"></div>
@@ -232,9 +233,11 @@
           <small id="variantStatusText"></small>
           <button type="button" id="variantPauseBtn" hidden>暂停</button>
           <button type="button" id="variantResumeBtn" hidden>继续</button>
-          <button type="button" id="variantExportBtn" hidden>导出 CBZ</button>
+          <button type="button" id="variantRebakeAllBtn" hidden title="选择仅重嵌修改页、全部重嵌、全部重翻或全部重翻并嵌字">重嵌 / 重译</button>
+          <button type="button" id="variantExportBtn" hidden>下载 CBZ</button>
           <button type="button" id="variantDeleteBtn" class="dangerBtn" hidden>删除版本</button>
         </div>
+        <div id="pretransList" class="pretransList" hidden></div>
       </div>
       <div class="detailCard previewCard">
         <div class="heading">
@@ -292,14 +295,69 @@
 
   <dialog id="bakeDialog">
     <form id="bakeForm">
-      <h2>后台整本精译</h2>
+      <h2>后台整本翻译 / 精译</h2>
       <label>目标语言<input id="bakeLang" required maxlength="32" placeholder="例如 简体中文 / English"></label>
-      <label class="check"><input type="checkbox" id="bakeUseLama" checked>启用 LaMa 整页原位擦字（推荐，后台修复背景网点）</label>
+      <label>处理模式
+        <select id="bakeMode">
+          <option value="bubble">整本预翻译（写入翻译缓存，进漫画点「翻译」直接使用）</option>
+          <option value="lama">多语言嵌字版（LaMa 后台擦字 + 嵌字，生成独立语言版本）</option>
+        </select>
+      </label>
+      <label class="check" id="bakeUseLamaWrap"><input type="checkbox" id="bakeUseLama" checked>启用 LaMa 整页原位擦字（推荐，后台修复背景网点）</label>
       <small id="bakeLamaHint" class="metaHint"></small>
       <p class="warn" id="bakeError"></p>
       <div class="bar">
         <button type="button" id="cancelBake">取消</button>
-        <button type="submit" class="primary">开始后台精译</button>
+        <button type="submit" id="bakeSubmitBtn" class="primary">开始后台精译</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="uploadVariantDialog">
+    <form id="uploadVariantForm">
+      <h2>上传其他语言版本</h2>
+      <label>目标语言<input id="uploadVarLang" required maxlength="32" placeholder="例如 简体中文 / English / 日本語"></label>
+      <label>漫画压缩包（ZIP / CBZ / RAR / CBR / 7Z / CB7）<input id="uploadVarFile" type="file" required accept=".zip,.cbz,.rar,.cbr,.7z,.cb7"></label>
+      <small class="metaHint">独立保存于侧车目录，不修改原书文件；完成后可在多语言切换与下载。</small>
+      <p class="warn" id="uploadVarError"></p>
+      <div class="bar">
+        <button type="button" id="cancelUploadVar">取消</button>
+        <button type="submit" id="uploadVarSubmitBtn" class="primary">上传并添加</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="variantEditDialog">
+    <form id="variantEditForm">
+      <h2>校对译文并重嵌此页</h2>
+      <small id="variantEditHint" class="metaHint">修改后将同步保存至翻译缓存并重新生成当前嵌字页，留空可删除该条气泡。</small>
+      <div id="variantEditList" class="variantEditList"></div>
+      <p class="warn" id="variantEditError"></p>
+      <div class="bar">
+        <button type="button" id="cancelVariantEdit">取消</button>
+        <button type="submit" id="saveVariantEditBtn" class="primary">保存并重嵌</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="rebuildVariantDialog">
+    <form id="rebuildVariantForm">
+      <h2>重嵌 / 重译版本</h2>
+      <small id="rebuildVarTarget" class="metaHint"></small>
+      <label>操作模式
+        <select id="rebuildVarMode">
+          <option value="changed">仅重嵌修改页（只重嵌已校对变动的页面，极速）</option>
+          <option value="retypeset">全部重新嵌字（复用现有译文缓存，重新擦字嵌字）</option>
+          <option value="retranslate">全部重新翻译（仅更新译文缓存，不重嵌图片）</option>
+          <option value="retranslate_bake">全部重翻并重新嵌字（忽略旧缓存，全本重翻 + 嵌字）</option>
+        </select>
+      </label>
+      <label class="check" id="rebuildUseLamaWrap"><input type="checkbox" id="rebuildUseLama" checked>启用 LaMa 整页原位擦字</label>
+      <small id="rebuildVarHint" class="metaHint"></small>
+      <p class="warn" id="rebuildVarError"></p>
+      <div class="bar">
+        <button type="button" id="cancelRebuildVar">取消</button>
+        <button type="submit" id="confirmRebuildVarBtn" class="primary">开始执行</button>
       </div>
     </form>
   </dialog>
@@ -312,6 +370,7 @@
         <span id="transStatus" hidden></span>
         <select id="readerLangSelect" aria-label="阅读语言" hidden></select>
         <button id="peekOrigBtn" hidden title="临时切换当前页为未翻译原图（快捷键 O）">看原页</button>
+        <button id="editVariantPageBtn" hidden title="手动校对当前页译文并立即重新嵌字">校对重嵌</button>
         <button id="rebakePageBtn" hidden title="重新翻译并嵌入当前精译页">重译此页</button>
         <button id="translatePageBtn" title="仅翻译当前显示的页面">译本页</button>
         <button id="displayBtn" title="亮度、暖色、缩放、画质、译文样式与自动翻页">显示</button>

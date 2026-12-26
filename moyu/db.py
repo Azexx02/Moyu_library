@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS book_variants(
     total_pages INTEGER DEFAULT 0,
     done_pages INTEGER DEFAULT 0,
     use_lama INTEGER DEFAULT 1,
+    render_mode TEXT DEFAULT 'lama',
     is_private INTEGER DEFAULT 0,
     error TEXT DEFAULT '',
     created_at REAL DEFAULT 0,
@@ -220,6 +221,11 @@ class Database:
                 self.conn.execute("ALTER TABLE bookmarks ADD COLUMN is_private INTEGER DEFAULT 0")
             if "is_private" not in progress_cols:
                 self.conn.execute("ALTER TABLE progress ADD COLUMN is_private INTEGER DEFAULT 0")
+            variant_cols = table_cols("book_variants")
+            if "render_mode" not in variant_cols:
+                self.conn.execute(
+                    "ALTER TABLE book_variants ADD COLUMN render_mode TEXT DEFAULT 'lama'"
+                )
             for col, ddl in (
                 ("login", "TEXT DEFAULT ''"),
                 ("pw", "BLOB DEFAULT NULL"),

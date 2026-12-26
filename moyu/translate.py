@@ -692,6 +692,48 @@ class TranslationService:
         )
         self.db.commit()
 
+    def get_shared_cached_blocks(
+        self, book_key: str, page: int, lang: str
+    ) -> list[dict[str, Any]] | None:
+        """Look up reusable OCR+translated blocks from the shared real-time cache."""
+        cfg = self.get_effective_config()
+        exact = self.get_cached(book_key, page, self._cache_lang_key(cfg, lang))
+        if exact and exact.get("mode") == "blocks" and isinstance(exact.get("blocks"), list):
+            return exact["blocks"]
+        row = self.db.execute(
+            "SELECT blocks FROM translations WHERE book = ? AND page = ? AND target_lang LIKE ? "
+            "ORDER BY stamp DESC LIMIT 1",
+            (book_key, page, f"%:{lang}"),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row[0])
+        except json.JSONDecodeError:
+            return None
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict) and data.get("mode") == "blocks" and isinstance(data.get("blocks"), list):
+            return data["blocks"]
+        return None
+
+    def save_shared_blocks(
+        self,
+        book_key: str,
+        page: int,
+        lang: str,
+        blocks: list[dict[str, Any]],
+        cfg: TranslationConfig | None = None,
+    ) -> None:
+        """Persist blocks into the shared real-time cache so both views reuse them."""
+        use_cfg = cfg or self.get_effective_config()
+        self.save_cached(
+            book_key,
+            page,
+            self._cache_lang_key(use_cfg, lang),
+            {"mode": "blocks", "blocks": blocks},
+        )
+
     async def _paced_mt_json(
         self,
         session: aiohttp.ClientSession,

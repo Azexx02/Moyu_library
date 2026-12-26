@@ -291,7 +291,9 @@ def create_app(config: Config | None = None) -> web.Application:
     shelves = ShelfService(db)
     documents = DocumentService(accounts, cfg)
     translator = TranslationService(db, cfg)
-    variants = BookVariantService(db, translator, cfg.state_dir)
+    variants = BookVariantService(
+        db, translator, cfg.state_dir, max_upload_bytes=cfg.max_upload_bytes
+    )
 
     attempts: dict[str, list[float]] = collections.defaultdict(list)
     image_limits = asyncio.Semaphore(16)
@@ -892,7 +894,7 @@ def create_app(config: Config | None = None) -> web.Application:
                         is_shared=is_shared_item,
                     )
                     if hit is not None:
-                        v_bytes, v_priv = hit
+                        v_bytes, v_priv, v_mime = hit
                         v_headers = {"X-Moyu-Variant": "1"}
                         if priv_mode or v_priv:
                             v_headers["Cache-Control"] = "no-store"
@@ -911,7 +913,7 @@ def create_app(config: Config | None = None) -> web.Application:
                             v_headers["Cache-Control"] = "private, max-age=86400"
                         return web.Response(
                             body=v_bytes,
-                            content_type="image/webp",
+                            content_type=f"image/{v_mime}",
                             headers=v_headers,
                         )
                     variant_fallback = True
@@ -1246,8 +1248,10 @@ def create_app(config: Config | None = None) -> web.Application:
             web.get("/variants/jobs", variants.handle_list_jobs),
             web.get("/variants/{key}", variants.handle_book_variants),
             web.post("/variants/{key}/start", variants.handle_start),
+            web.post("/variants/{key}/upload", variants.handle_upload),
             web.post("/variants/{key}/pause", variants.handle_pause),
             web.post("/variants/{key}/delete", variants.handle_delete),
+            web.get(r"/variants/{key}/{page:\d+}/blocks", variants.handle_page_blocks),
             web.post(r"/variants/{key}/{page:\d+}/rebake", variants.handle_rebake_page),
             web.get("/variants/{key}/export", variants.handle_export),
             web.get("/system/config", sysconfig.handle_config),

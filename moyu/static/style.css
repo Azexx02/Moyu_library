@@ -999,6 +999,48 @@ form small {
   margin-top: 0;
 }
 
+.variantHeadActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.variantEditList {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 55vh;
+  overflow: auto;
+  margin: 10px 0;
+}
+
+.variantEditItem {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pretransList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line);
+}
+
+.pretransRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pretransRow small {
+  margin-right: auto;
+  margin-top: 0;
+}
+
 #readerLangSelect {
   padding: 5px 8px;
   font-size: 12px;
