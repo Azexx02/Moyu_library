@@ -300,10 +300,10 @@
       <label>处理模式
         <select id="bakeMode">
           <option value="bubble">整本预翻译（写入翻译缓存，进漫画点「翻译」直接使用）</option>
-          <option value="lama">多语言嵌字版（LaMa 后台擦字 + 嵌字，生成独立语言版本）</option>
+          <option value="lama">多语言嵌字版（后台擦字 + 嵌字，生成独立语言版本）</option>
         </select>
       </label>
-      <label class="check" id="bakeUseLamaWrap"><input type="checkbox" id="bakeUseLama" checked>启用 LaMa 整页原位擦字（推荐，后台修复背景网点）</label>
+      <label class="check" id="bakeUseLamaWrap"><input type="checkbox" id="bakeUseLama" checked>使用 LaMa AI 擦字修复背景网点（不勾选则用纯底色覆盖原字，更快更省内存）</label>
       <small id="bakeLamaHint" class="metaHint"></small>
       <p class="warn" id="bakeError"></p>
       <div class="bar">
@@ -352,7 +352,7 @@
           <option value="retranslate_bake">全部重翻并重新嵌字（忽略旧缓存，全本重翻 + 嵌字）</option>
         </select>
       </label>
-      <label class="check" id="rebuildUseLamaWrap"><input type="checkbox" id="rebuildUseLama" checked>启用 LaMa 整页原位擦字</label>
+      <label class="check" id="rebuildUseLamaWrap"><input type="checkbox" id="rebuildUseLama" checked>使用 LaMa AI 擦字修复背景网点（不勾选则用纯底色覆盖原字）</label>
       <small id="rebuildVarHint" class="metaHint"></small>
       <p class="warn" id="rebuildVarError"></p>
       <div class="bar">
@@ -366,6 +366,7 @@
     <nav>
       <div class="readerNavTop">
         <button id="back">‹ 返回书库</button>
+        <button id="toDetailBtn" hidden>详情</button>
         <strong id="title"></strong>
         <span id="transStatus" hidden></span>
         <select id="readerLangSelect" aria-label="阅读语言" hidden></select>
@@ -416,7 +417,6 @@
           <option value="12">12 秒</option>
         </select>
       </label>
-      <button type="button" id="pretranslateBtn">预翻译后 3 页</button>
       <button type="button" id="resetDisplay">恢复默认</button>
     </div>
     <div id="readerBody">

@@ -24,6 +24,7 @@ let lastLamaReady = false;
 let availableFonts = [];
 let activeShelf = null;
 let detail = null;
+let detailHydrated = false;
 let detailOffset = 0;
 let listOffset = 0;
 let folder = "";
@@ -37,7 +38,9 @@ let autoTranslate = false;
 let transStatusTimer = null;
 let autoTransTimer = null;
 let autoTransGen = 0;
-const translatingKeys = new Set();
+let autoTransBusy = false;
+let autoTransNeedsRestart = false;
+const translatingKeys = new Map();
 const preloadPool = new Map();
 
 function thumbCoverUrl(key) {
@@ -113,6 +116,7 @@ function cancelAutoTranslateQueue() {
     autoTransTimer = null;
   }
   autoTransGen++;
+  autoTransNeedsRestart = false;
 }
 let privateItems = new Set();
 let privateProgressKeys = new Set();
@@ -1030,7 +1034,7 @@ function draw() {
         make("span", "", rm.title),
         make("small", "", `第 ${posNum} / ${rb[2]} 页`)
       );
-      btn.onclick = () => openBook(rb);
+      btn.onclick = () => openFromContinue(rb);
       contList.append(btn);
     }
     contBar.hidden = !recent.length;
@@ -1844,6 +1848,14 @@ $("variantDeleteBtn").onclick = async () => {
   await refreshDetailVariants();
 };
 
+function hydrateDetailView(b) {
+  detailHydrated = true;
+  bindCoverImg($("detailCover"), b[0]);
+  paintDetail();
+  refreshDetailVariants();
+  thumbnails($("strip"), b);
+}
+
 function showDetail(b) {
   detail = b;
   const savedLang = getStoredBookLang(b[0]);
@@ -1853,17 +1865,29 @@ function showDetail(b) {
   history.pushState({ detail: true }, "", "#details");
   $("browse").hidden = true;
   $("details").hidden = false;
-  bindCoverImg($("detailCover"), b[0]);
-  paintDetail();
-  refreshDetailVariants();
-  thumbnails($("strip"), b);
+  hydrateDetailView(b);
   window.scrollTo(0, 0);
+}
+
+function openFromContinue(b) {
+  listOffset = scrollY;
+  detailOffset = 0;
+  detail = b;
+  detailHydrated = false;
+  const savedLang = getStoredBookLang(b[0]);
+  const bakedVars = getBookVariants(b[0]).filter((v) => v.render_mode !== "bubble");
+  selectedDetailLang = bakedVars.some((v) => v.lang === savedLang) ? savedLang : "";
+  history.pushState({ detail: true }, "", "#details");
+  $("browse").hidden = true;
+  $("details").hidden = true;
+  openBook(b);
 }
 
 function closeDetail() {
   if (!detail) return;
   stopDetailPoll();
   detail = null;
+  detailHydrated = false;
   selectedDetailLang = "";
   $("browse").hidden = false;
   $("details").hidden = true;
@@ -2432,72 +2456,118 @@ async function translatePageSilent(targetBook, pageNum, force = false) {
   if (!targetBook || pageNum < 1 || pageNum > targetBook[2]) return false;
   const k = transKey(targetBook[0], pageNum);
   if (!force && pageTranslations.has(k)) return true;
-  if (translatingKeys.has(k)) return false;
-  translatingKeys.add(k);
-  try {
-    const res = await request("/translate/" + targetBook[0] + "/" + pageNum, { force });
-    if (book !== targetBook) return false;
-    pageTranslations.set(k, {
-      mode: res.mode || "blocks",
-      blocks: res.blocks || [],
-      image: res.image || "",
-    });
-    const wrap = $("pages").querySelector(`.pageWrap[data-page="${pageNum}"]`);
-    if (wrap) applyTranslationToWrap(wrap, targetBook[0], pageNum);
-    updateTransButtons();
-    return true;
-  } finally {
-    translatingKeys.delete(k);
+  if (!force && translatingKeys.has(k)) return await translatingKeys.get(k);
+  const task = (async () => {
+    try {
+      const res = await request("/translate/" + targetBook[0] + "/" + pageNum, { force });
+      if (book !== targetBook) return false;
+      pageTranslations.set(k, {
+        mode: res.mode || "blocks",
+        blocks: res.blocks || [],
+        image: res.image || "",
+      });
+      const wrap = $("pages").querySelector(`.pageWrap[data-page="${pageNum}"]`);
+      if (wrap) applyTranslationToWrap(wrap, targetBook[0], pageNum);
+      updateTransButtons();
+      return true;
+    } finally {
+      if (translatingKeys.get(k) === task) translatingKeys.delete(k);
+    }
+  })();
+  translatingKeys.set(k, task);
+  return await task;
+}
+
+function scheduleIdlePrefetch(gen, targetBook, nextPg, delayMs) {
+  if (!autoTranslate || activeVariant || book !== targetBook || gen !== autoTransGen) return;
+  while (nextPg <= targetBook[2] && pageTranslations.has(transKey(targetBook[0], nextPg))) {
+    nextPg++;
+  }
+  if (nextPg > targetBook[2]) return;
+  autoTransTimer = setTimeout(async () => {
+    autoTransTimer = null;
+    if (!autoTranslate || activeVariant || book !== targetBook || gen !== autoTransGen) return;
+    if (autoTransBusy) {
+      autoTransNeedsRestart = true;
+      return;
+    }
+    autoTransBusy = true;
+    let failed = false;
+    try {
+      await translatePageSilent(targetBook, nextPg, false);
+    } catch {
+      failed = true;
+    } finally {
+      autoTransBusy = false;
+    }
+    if (autoTransNeedsRestart && autoTranslate && !activeVariant && book) {
+      autoTransNeedsRestart = false;
+      pumpAutoTranslate(autoTransGen, book);
+      return;
+    }
+    if (!failed && autoTranslate && !activeVariant && book === targetBook && gen === autoTransGen) {
+      scheduleIdlePrefetch(gen, targetBook, nextPg + 1, 350);
+    }
+  }, delayMs);
+}
+
+async function pumpAutoTranslate(gen, targetBook) {
+  if (!autoTranslate || activeVariant || book !== targetBook || gen !== autoTransGen) return;
+  if (autoTransBusy) {
+    autoTransNeedsRestart = true;
+    const pages = getVisiblePages();
+    if (pages.some((p) => !pageTranslations.has(transKey(targetBook[0], p)))) {
+      setTransStatus("自动翻译中…");
+    }
+    return;
+  }
+
+  const pages = getVisiblePages();
+  const pending = pages.filter((p) => !pageTranslations.has(transKey(targetBook[0], p)));
+  let hadError = false;
+  if (pending.length) {
+    autoTransBusy = true;
+    setTransStatus("自动翻译中…");
+    try {
+      for (const p of pending) {
+        if (!autoTranslate || activeVariant || book !== targetBook || gen !== autoTransGen) return;
+        await translatePageSilent(targetBook, p, false);
+      }
+      if (gen === autoTransGen && !autoTransNeedsRestart) {
+        setTransStatus("已翻译", 2200);
+      }
+    } catch (err) {
+      hadError = true;
+      if (gen === autoTransGen && !autoTransNeedsRestart) {
+        setTransStatus("翻译失败：" + err.message, 4500);
+      }
+    } finally {
+      autoTransBusy = false;
+    }
+  }
+
+  if (autoTransNeedsRestart && autoTranslate && !activeVariant && book) {
+    autoTransNeedsRestart = false;
+    pumpAutoTranslate(autoTransGen, book);
+    return;
+  }
+  if (!hadError && autoTranslate && !activeVariant && book === targetBook && gen === autoTransGen) {
+    scheduleIdlePrefetch(gen, targetBook, pages[pages.length - 1] + 1, 800);
   }
 }
 
 function ensureAutoTranslateForVisible(immediate = false) {
   cancelAutoTranslateQueue();
-  if (!autoTranslate || !book) return;
+  if (!autoTranslate || activeVariant || !book) return;
   const gen = autoTransGen;
   const targetBook = book;
-
-  const runner = async () => {
-    autoTransTimer = null;
-    if (!autoTranslate || book !== targetBook || gen !== autoTransGen) return;
-    const pages = getVisiblePages();
-    const pending = pages.filter((p) => !pageTranslations.has(transKey(targetBook[0], p)));
-    let hadError = false;
-    if (pending.length) {
-      setTransStatus("自动翻译中…");
-      try {
-        for (const p of pending) {
-          if (!autoTranslate || book !== targetBook || gen !== autoTransGen) return;
-          await translatePageSilent(targetBook, p, false);
-        }
-        if (gen === autoTransGen) setTransStatus("已翻译", 2200);
-      } catch (err) {
-        hadError = true;
-        if (gen === autoTransGen) setTransStatus("翻译失败：" + err.message, 4500);
-      }
-    }
-    const nextPage = pages[pages.length - 1] + 1;
-    if (
-      !hadError &&
-      autoTranslate &&
-      book === targetBook &&
-      gen === autoTransGen &&
-      nextPage <= targetBook[2]
-    ) {
-      if (!pageTranslations.has(transKey(targetBook[0], nextPage))) {
-        try {
-          await translatePageSilent(targetBook, nextPage, false);
-        } catch {
-          // Silently ignore prefetch failures so current page status stays clean.
-        }
-      }
-    }
-  };
-
   if (immediate) {
-    runner();
+    pumpAutoTranslate(gen, targetBook);
   } else {
-    autoTransTimer = setTimeout(runner, 280);
+    autoTransTimer = setTimeout(() => {
+      autoTransTimer = null;
+      pumpAutoTranslate(gen, targetBook);
+    }, 450);
   }
 }
 
@@ -2785,35 +2855,10 @@ $("resetDisplay").onclick = () => {
   store.opts = JSON.stringify(opts);
   applyDisplaySettings();
 };
-$("pretranslateBtn").onclick = async () => {
-  if (!book) return;
-  const targetBook = book;
-  const btn = $("pretranslateBtn");
-  btn.disabled = true;
-  btn.textContent = "预翻译中…";
-  try {
-    const startPg = getVisiblePages().slice(-1)[0] + 1;
-    for (let i = startPg; i <= Math.min(targetBook[2], startPg + 2); i++) {
-      if (book !== targetBook) break;
-      const k = transKey(targetBook[0], i);
-      if (pageTranslations.has(k)) continue;
-      const res = await request("/translate/" + targetBook[0] + "/" + i, { force: false });
-      pageTranslations.set(k, {
-        mode: res.mode || "blocks",
-        blocks: res.blocks || [],
-        image: res.image || "",
-      });
-    }
-  } catch (err) {
-    alert(err.message);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "预翻译后 3 页";
-  }
-};
 
 function openBook(b, n, forceLang = null) {
   $("back").textContent = detail ? "‹ 详情" : "‹ 返回书库";
+  if ($("toDetailBtn")) $("toDetailBtn").hidden = !!detail;
   book = b;
   const readyVars = getReadyBakedVariants(b[0]);
   if (forceLang !== null) {
@@ -2869,7 +2914,12 @@ window.onpopstate = () => {
     closeBook();
     if (detail) {
       $("details").hidden = false;
-      $("resumeBook").textContent = "继续阅读";
+      if (!detailHydrated) {
+        hydrateDetailView(detail);
+      } else {
+        paintDetail();
+        refreshDetailVariants();
+      }
       window.scrollTo(0, detailOffset);
     }
   } else if (detail) {
@@ -2877,6 +2927,24 @@ window.onpopstate = () => {
   }
 };
 $("back").onclick = () => history.back();
+if ($("toDetailBtn")) {
+  $("toDetailBtn").onclick = () => {
+    if (!book || detail) return;
+    const cur = book;
+    listOffset = scrollY;
+    detailOffset = 0;
+    closeBook();
+    detail = cur;
+    const savedLang = getStoredBookLang(cur[0]);
+    const bakedVars = getBookVariants(cur[0]).filter((v) => v.render_mode !== "bubble");
+    selectedDetailLang = bakedVars.some((v) => v.lang === savedLang) ? savedLang : "";
+    history.replaceState({ detail: true }, "", "#details");
+    $("browse").hidden = true;
+    $("details").hidden = false;
+    hydrateDetailView(cur);
+    window.scrollTo(0, 0);
+  };
+}
 
 function showWebtoon(n) {
   cleanupWebtoonObserver();
