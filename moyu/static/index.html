@@ -273,22 +273,27 @@
 
   <section id="reader" hidden>
     <nav>
-      <button id="back">‹ 返回书库</button>
-      <strong id="title"></strong>
-      <button id="bookmarkBtn" title="添加或取消当前页书签">☆ 书签</button>
-      <button id="bookmarkListBtn" title="查看本书书签">清单</button>
-      <button id="translateBtn" title="开启后在本漫画翻页时自动翻译">翻译</button>
-      <button id="toggleTrans" hidden>隐藏译文</button>
-      <button id="transModeBtn" hidden title="切换气泡覆盖与侧边对照栏（不遮原画）">对照栏</button>
-      <button id="retranslateBtn" hidden title="忽略缓存重新翻译当前页">重译</button>
-      <span id="transStatus" hidden></span>
-      <button id="displayBtn" title="亮度、暖色、缩放、译文样式与自动翻页">显示</button>
-      <button id="webtoon">条漫</button>
-      <button id="fit">适宽</button>
-      <button id="spread">双页</button>
-      <button id="offset" hidden title="首页单独显示（封面居中）">首单</button>
-      <button id="rtl">右翻左</button>
-      <button id="full">全屏</button>
+      <div class="readerNavTop">
+        <button id="back">‹ 返回书库</button>
+        <strong id="title"></strong>
+        <span id="transStatus" hidden></span>
+        <button id="translatePageBtn" title="仅翻译当前显示的页面">译本页</button>
+        <button id="displayBtn" title="亮度、暖色、缩放、画质、译文样式与自动翻页">显示</button>
+      </div>
+      <div class="readerNavTools">
+        <button id="autoTranslateBtn" title="开启后在本漫画翻页时自动翻译">自动译</button>
+        <button id="toggleTrans" hidden>隐藏译文</button>
+        <button id="transModeBtn" hidden title="切换气泡覆盖与侧边对照栏（不遮原画）">对照栏</button>
+        <button id="retranslateBtn" hidden title="忽略缓存重新翻译当前页">重译</button>
+        <button id="bookmarkBtn" title="添加或取消当前页书签">☆ 书签</button>
+        <button id="bookmarkListBtn" title="查看本书书签">清单</button>
+        <button id="webtoon">条漫</button>
+        <button id="fit">适宽</button>
+        <button id="spread">双页</button>
+        <button id="offset" hidden title="首页单独显示（封面居中）">首单</button>
+        <button id="rtl">右翻左</button>
+        <button id="full">全屏</button>
+      </div>
     </nav>
     <div id="readerPanel" hidden>
       <label>亮度 <input type="range" id="brRange" min="40" max="120" value="100"></label>

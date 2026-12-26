@@ -118,6 +118,9 @@ def _parse_sidecar(raw: bytes, kind: str) -> dict[str, Any] | None:
     return None
 
 
+_SENTINEL = object()
+
+
 class Library:
     """Active storage session holding scanned comics, archives, documents, and caches."""
 
@@ -130,6 +133,8 @@ class Library:
         max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
         max_archive_bytes: int = DEFAULT_MAX_ARCHIVE_BYTES,
         is_shared: bool = False,
+        db: Any = None,
+        persist_index: bool = False,
     ) -> None:
         if isinstance(backend, StorageBackend):
             self.backend = backend
@@ -140,17 +145,63 @@ class Library:
         self.max_image_bytes = max_image_bytes
         self.max_archive_bytes = max_archive_bytes
         self.is_shared = bool(is_shared)
+        self.db = db
+        self.persist_index = bool(persist_index and db is not None)
         self.books: dict[str, BookEntry] = {}
         self.docs: dict[str, str] = {}
         self.parsed: dict[str, dict[str, Any]] = {}
         self.items: list[list[Any]] = []
         self.thumbs: OrderedDict[tuple[str, int], bytes] = OrderedDict()
         self.preview: tuple[str, bytes | None] = ("", None)
+        self._folder_sidecars: dict[str, tuple[str, str] | None] = {}
+        self._archive_stats: dict[str, tuple[int, int]] = {}
         self.busy = True
         self.last = time.monotonic()
         self.errors = 0
         self.closed = False
         self.task: asyncio.Task[None] | None = None
+
+    def hydrate_from_index(self, max_age_sec: float = 300.0) -> tuple[bool, bool]:
+        """Populate state from persistent SQLite index if allowed.
+
+        Returns ``(hydrated, is_fresh)``.
+        """
+        if not self.persist_index or self.db is None:
+            return False, False
+        cached = self.db.get_library_index(self.path)
+        if not cached:
+            return False, False
+        payload, stamp = cached
+        raw_books = payload.get("books")
+        raw_docs = payload.get("docs")
+        raw_parsed = payload.get("parsed")
+        raw_items = payload.get("items")
+        if not (
+            isinstance(raw_books, dict)
+            and isinstance(raw_docs, dict)
+            and isinstance(raw_parsed, dict)
+            and isinstance(raw_items, list)
+        ):
+            return False, False
+        try:
+            books = {
+                k: BookEntry(
+                    kind=str(v["kind"]),
+                    path=str(v["path"]),
+                    files=list(v["files"]),
+                    cover=str(v["cover"]),
+                )
+                for k, v in raw_books.items()
+            }
+        except Exception:
+            return False, False
+        self.books = books
+        self.docs = {str(k): str(v) for k, v in raw_docs.items()}
+        self.parsed = {str(k): v for k, v in raw_parsed.items() if isinstance(v, dict)}
+        self.items = raw_items
+        self.busy = False
+        is_fresh = (time.time() - stamp) < max_age_sec
+        return True, is_fresh
 
     @property
     def display_name(self) -> str:
@@ -168,6 +219,7 @@ class Library:
         cover: str | None = None
         docs: list[str] = []
         archives: list[str] = []
+        sidecar_names: list[str] = []
 
         for entry in self.backend.list_dir(path):
             name = entry.name
@@ -187,12 +239,18 @@ class Library:
                 docs.append(name)
             elif entry.is_file and lower.endswith(ARCHIVE_EXTS):
                 archives.append(name)
+                if entry.mtime_ns > 0 and entry.size > 0:
+                    arc_path = self.backend.join(path, name)
+                    self._archive_stats[arc_path] = (entry.mtime_ns, entry.size)
             elif entry.is_file and lower.endswith(IMAGE_EXTS):
                 if lower.startswith(("cover.", "thumb.")):
                     cover = cover or name
                 else:
                     files.append(name)
+            elif entry.is_file and lower in ("comicinfo.xml", "info.json"):
+                sidecar_names.append(name)
 
+        self._folder_sidecars[path] = _find_meta_member(sidecar_names)
         numeric_files = [f for f in files if f.split(".")[0].isdecimal()]
         chosen = numeric_files or files
         return (
@@ -204,11 +262,15 @@ class Library:
         )
 
     def _scrape_folder_meta(self, path: str) -> dict[str, Any] | None:
-        try:
-            entries = self.backend.list_dir(path)
-        except Exception:
-            return None
-        match = _find_meta_member([e.name for e in entries if e.is_file])
+        cached = self._folder_sidecars.pop(path, _SENTINEL)
+        if cached is _SENTINEL:
+            try:
+                entries = self.backend.list_dir(path)
+            except Exception:
+                return None
+            match = _find_meta_member([e.name for e in entries if e.is_file])
+        else:
+            match = cached  # type: ignore[assignment]
         if not match:
             return None
         meta_name, kind = match
@@ -223,6 +285,28 @@ class Library:
     def _inspect_archive(
         self, archive_path: str
     ) -> tuple[BookEntry, dict[str, Any] | None] | None:
+        stat_sig = self._archive_stats.pop(archive_path, None)
+        if (
+            self.persist_index
+            and self.db is not None
+            and stat_sig is not None
+            and stat_sig[0] > 0
+            and stat_sig[1] > 0
+        ):
+            cached = self.db.get_archive_meta(archive_path, stat_sig[0], stat_sig[1])
+            if cached is not None:
+                entry_d, parsed_d = cached
+                try:
+                    entry = BookEntry(
+                        kind=str(entry_d["kind"]),
+                        path=str(entry_d["path"]),
+                        files=list(entry_d["files"]),
+                        cover=str(entry_d["cover"]),
+                    )
+                    return entry, parsed_d or None
+                except Exception:
+                    pass
+
         with self.backend.open_archive_handle(archive_path, self.max_archive_bytes) as arc:
             all_files = arc.list_files()
             members = [name for name in all_files if _is_valid_archive_image(name)]
@@ -254,6 +338,28 @@ class Library:
             files=pages,
             cover=cover or pages[0],
         )
+        if (
+            self.persist_index
+            and self.db is not None
+            and stat_sig is not None
+            and stat_sig[0] > 0
+            and stat_sig[1] > 0
+        ):
+            try:
+                self.db.save_archive_meta(
+                    archive_path,
+                    stat_sig[0],
+                    stat_sig[1],
+                    {
+                        "kind": entry.kind,
+                        "path": entry.path,
+                        "files": entry.files,
+                        "cover": entry.cover,
+                    },
+                    meta_extra or {},
+                )
+            except Exception:
+                pass
         return entry, meta_extra
 
     async def scan(
@@ -267,27 +373,36 @@ class Library:
             ]
         ] = [(self.path, first)]
         self.busy = True
-        self.errors = 0
-        self.books = {}
-        self.docs = {}
-        self.parsed = {}
-        self.items = []
+        errors = 0
+        had_items = bool(self.items)
+        books: dict[str, BookEntry] = {}
+        docs: dict[str, str] = {}
+        parsed: dict[str, dict[str, Any]] = {}
+        items: list[list[Any]] = []
+        if not had_items:
+            self.errors = 0
+            self.books = books
+            self.docs = docs
+            self.parsed = parsed
+            self.items = items
         try:
             while todo and not self.closed:
                 path, res = todo.pop()
                 try:
-                    dirs, files, cover, docs, archives = res or await asyncio.to_thread(
+                    dirs, files, cover, doc_names, archives = res or await asyncio.to_thread(
                         self.folder, path
                     )
                 except Exception:
-                    self.errors += 1
+                    errors += 1
+                    if not had_items:
+                        self.errors = errors
                     continue
 
-                for name in sorted(docs, key=natural_sort_key):
+                for name in sorted(doc_names, key=natural_sort_key):
                     doc = self.backend.join(path, name)
                     key = hashlib.sha256(doc.encode()).hexdigest()[:24]
-                    self.docs[key] = doc
-                    self.items.append(
+                    docs[key] = doc
+                    items.append(
                         [
                             key,
                             name,
@@ -316,15 +431,17 @@ class Library:
                     )
                     for name, (archive_path, inspected) in zip(archives, arc_results):
                         if inspected == "ERROR":
-                            self.errors += 1
+                            errors += 1
+                            if not had_items:
+                                self.errors = errors
                             continue
                         if inspected is None:
                             continue
                         entry, extra = inspected
                         key = hashlib.sha256(archive_path.encode()).hexdigest()[:24]
-                        self.books[key] = entry
-                        self.parsed[key] = merge_parsed_meta(parse_comic_name(name), extra)
-                        self.items.append([key, name, len(entry.files)])
+                        books[key] = entry
+                        parsed[key] = merge_parsed_meta(parse_comic_name(name), extra)
+                        items.append([key, name, len(entry.files)])
                 else:
                     for name in archives:
                         archive_path = self.backend.join(path, name)
@@ -333,32 +450,62 @@ class Library:
                                 self._inspect_archive, archive_path
                             )
                         except Exception:
-                            self.errors += 1
+                            errors += 1
+                            if not had_items:
+                                self.errors = errors
                             continue
                         if inspected is None:
                             continue
                         entry, extra = inspected
                         key = hashlib.sha256(archive_path.encode()).hexdigest()[:24]
-                        self.books[key] = entry
-                        self.parsed[key] = merge_parsed_meta(parse_comic_name(name), extra)
-                        self.items.append([key, name, len(entry.files)])
+                        books[key] = entry
+                        parsed[key] = merge_parsed_meta(parse_comic_name(name), extra)
+                        items.append([key, name, len(entry.files)])
 
                 if files:
                     key = hashlib.sha256(path.encode()).hexdigest()[:24]
                     display = self.backend.basename(path) or path
                     extra = await asyncio.to_thread(self._scrape_folder_meta, path)
-                    self.books[key] = BookEntry(
+                    books[key] = BookEntry(
                         kind="folder",
                         path=path,
                         files=files,
                         cover=cover or files[0],
                     )
-                    self.parsed[key] = merge_parsed_meta(parse_comic_name(display), extra)
-                    self.items.append([key, display, len(files)])
+                    parsed[key] = merge_parsed_meta(parse_comic_name(display), extra)
+                    items.append([key, display, len(files)])
 
                 todo.extend(
                     (d, None) for d in sorted(dirs, key=natural_sort_key, reverse=True)
                 )
+
+            if not self.closed:
+                self.books = books
+                self.docs = docs
+                self.parsed = parsed
+                self.items = items
+                self.errors = errors
+                if self.persist_index and self.db is not None and errors == 0:
+                    try:
+                        self.db.save_library_index(
+                            self.path,
+                            {
+                                "books": {
+                                    k: {
+                                        "kind": v.kind,
+                                        "path": v.path,
+                                        "files": v.files,
+                                        "cover": v.cover,
+                                    }
+                                    for k, v in books.items()
+                                },
+                                "docs": docs,
+                                "parsed": parsed,
+                                "items": items,
+                            },
+                        )
+                    except Exception:
+                        pass
         finally:
             self.busy = False
 
@@ -419,10 +566,12 @@ class CompositeLibrary:
         display_name: str = "全部书库",
         only_private: bool = False,
         initial_errors: list[dict[str, str]] | None = None,
+        db: Any = None,
     ) -> None:
         self.sources = sources
         self.display_name = display_name
         self.only_private = only_private
+        self.db = db
         self.protocol = "multi"
         self.path = ""
         self.books: dict[str, BookEntry] = {}
@@ -441,6 +590,63 @@ class CompositeLibrary:
         self.errors = 0
         self.closed = False
         self.task: asyncio.Task[None] | None = None
+
+    def hydrate_from_index(self, max_age_sec: float = 300.0) -> tuple[bool, bool]:
+        """Hydrate non-private sub-libraries from SQLite index for instant view opening."""
+        if self.only_private:
+            return False, False
+        books: dict[str, BookEntry] = {}
+        docs: dict[str, str] = {}
+        parsed: dict[str, dict[str, Any]] = {}
+        items: list[list[Any]] = []
+        key_lib: dict[str, Library] = {}
+        path_lib: dict[str, Library] = {}
+        item_sources: dict[str, dict[str, Any]] = {}
+        seen_keys: set[str] = set()
+        any_hydrated = False
+        all_fresh = True
+        for src_name, src_priv, sub in self.sources:
+            if src_priv:
+                all_fresh = False
+                continue
+            ok, fresh = sub.hydrate_from_index(max_age_sec=max_age_sec)
+            if not ok:
+                all_fresh = False
+                continue
+            any_hydrated = True
+            if not fresh:
+                all_fresh = False
+            for item in sub.items:
+                key = item[0]
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                items.append(item)
+                key_lib[key] = sub
+                item_sources[key] = {
+                    "name": src_name,
+                    "is_private": src_priv,
+                    "is_shared": bool(sub.is_shared),
+                }
+                if key in sub.books:
+                    books[key] = sub.books[key]
+                    path_lib[sub.books[key].path] = sub
+                if key in sub.docs:
+                    docs[key] = sub.docs[key]
+                    path_lib[sub.docs[key]] = sub
+                if key in sub.parsed:
+                    parsed[key] = sub.parsed[key]
+        if any_hydrated:
+            self.books = books
+            self.docs = docs
+            self.parsed = parsed
+            self.items = items
+            self.key_lib = key_lib
+            self.path_lib = path_lib
+            self.item_sources = item_sources
+            if all_fresh:
+                self.busy = False
+        return any_hydrated, (any_hydrated and all_fresh)
 
     def backend_for(self, key: str) -> StorageBackend:
         sub = self.key_lib.get(key)

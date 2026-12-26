@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(
@@ -116,6 +118,19 @@ CREATE TABLE IF NOT EXISTS audit_log(
     ip TEXT,
     event TEXT,
     detail TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS library_index(
+    source_root TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    stamp REAL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS archive_meta_cache(
+    path TEXT PRIMARY KEY,
+    mtime_ns INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    entry_json TEXT NOT NULL,
+    parsed_json TEXT NOT NULL,
+    stamp REAL DEFAULT 0
 );
 """
 
@@ -263,6 +278,73 @@ class Database:
             }
             for row in rows
         ]
+
+    def get_library_index(self, source_root: str) -> tuple[dict[str, Any], float] | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT payload, stamp FROM library_index WHERE source_root = ?",
+                (source_root,),
+            ).fetchone()
+        if not row or not row[0]:
+            return None
+        try:
+            data = json.loads(row[0])
+            if isinstance(data, dict):
+                return data, float(row[1] or 0.0)
+        except (ValueError, TypeError):
+            pass
+        return None
+
+    def save_library_index(self, source_root: str, payload: dict[str, Any]) -> None:
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        with self._lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO library_index(source_root, payload, stamp) "
+                "VALUES(?, ?, ?)",
+                (source_root, raw, time.time()),
+            )
+            self.conn.commit()
+
+    def get_archive_meta(
+        self, path: str, mtime_ns: int, size: int
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT mtime_ns, size, entry_json, parsed_json "
+                "FROM archive_meta_cache WHERE path = ?",
+                (path,),
+            ).fetchone()
+        if not row:
+            return None
+        if int(row[0]) != int(mtime_ns) or int(row[1]) != int(size):
+            return None
+        try:
+            entry_d = json.loads(row[2])
+            parsed_d = json.loads(row[3])
+            if isinstance(entry_d, dict) and isinstance(parsed_d, dict):
+                return entry_d, parsed_d
+        except (ValueError, TypeError):
+            pass
+        return None
+
+    def save_archive_meta(
+        self,
+        path: str,
+        mtime_ns: int,
+        size: int,
+        entry_dict: dict[str, Any],
+        parsed_dict: dict[str, Any],
+    ) -> None:
+        entry_raw = json.dumps(entry_dict, ensure_ascii=False, separators=(",", ":"))
+        parsed_raw = json.dumps(parsed_dict, ensure_ascii=False, separators=(",", ":"))
+        with self._lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO archive_meta_cache("
+                "path, mtime_ns, size, entry_json, parsed_json, stamp"
+                ") VALUES(?, ?, ?, ?, ?, ?)",
+                (path, int(mtime_ns), int(size), entry_raw, parsed_raw, time.time()),
+            )
+            self.conn.commit()
 
     def commit(self) -> None:
         with self._lock:

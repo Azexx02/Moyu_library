@@ -854,8 +854,9 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(pub_books["lib_shared"])
         await self._api("/private-items", {"keys": [pub_key], "private": True}, 400)
 
-        # Connect normal alice to personal home library and wait briefly for scan
+        # Connect normal alice to personal home library and refresh to pick up newly written files
         await self._api("/connect", {"library_id": home_id})
+        await self._api("/refresh", {})
         for _ in range(20):
             books_res = await self._api("/books?start=0")
             if not books_res["busy"]:

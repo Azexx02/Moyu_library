@@ -67,7 +67,7 @@ def _optimize_page_image(data: bytes, mime: str) -> tuple[bytes, str]:
             )
             conv = im.convert("RGBA" if has_alpha else "RGB")
             buf = io.BytesIO()
-            conv.save(buf, "WEBP", quality=OPT_PAGE_QUALITY, method=2)
+            conv.save(buf, "WEBP", quality=OPT_PAGE_QUALITY, method=1)
             out = buf.getvalue()
             if len(out) < len(data):
                 return out, "webp"
@@ -446,6 +446,8 @@ def create_app(config: Config | None = None) -> web.Application:
                             max_image_bytes=cfg.max_image_bytes,
                             max_archive_bytes=cfg.max_archive_bytes,
                             is_shared=bool(entry.get("is_shared")),
+                            db=db,
+                            persist_index=not bool(entry["is_private"]),
                         )
                         sub_sources.append((entry["name"], bool(entry["is_private"]), sub_lib))
                     except Exception as exc:
@@ -470,7 +472,9 @@ def create_app(config: Config | None = None) -> web.Application:
                     display_name="仅独立空间" if only_private else "全部书库",
                     only_private=only_private,
                     initial_errors=faults,
+                    db=db,
                 )
+                hydrated, is_fresh = comp_lib.hydrate_from_index()
                 session = request["a"]
                 if session not in accounts.logins.values():
                     await asyncio.to_thread(comp_lib.disconnect)
@@ -483,7 +487,8 @@ def create_app(config: Config | None = None) -> web.Application:
                 session["lib_private"] = only_private
                 session["lib_shared"] = False
                 session["library_id"] = raw_lib_id
-                comp_lib.task = asyncio.create_task(comp_lib.scan())
+                if not (hydrated and is_fresh):
+                    comp_lib.task = asyncio.create_task(comp_lib.scan())
                 return accounts.user_info_response(session)
 
             if raw_lib_id:
@@ -527,6 +532,8 @@ def create_app(config: Config | None = None) -> web.Application:
                                 max_image_bytes=cfg.max_image_bytes,
                                 max_archive_bytes=cfg.max_archive_bytes,
                                 is_shared=is_shared_conn,
+                                db=db,
+                                persist_index=not is_private_conn,
                             )
                             sub_sources_multi.append(
                                 (resolved_lib["name"], is_private_conn, sub_lib)
@@ -547,9 +554,11 @@ def create_app(config: Config | None = None) -> web.Application:
                     comp_lib = CompositeLibrary(
                         sub_sources_multi,
                         display_name=resolved_lib["name"],
-                        only_private=False,
+                        only_private=is_private_conn,
                         initial_errors=faults_multi,
+                        db=db,
                     )
+                    hydrated, is_fresh = comp_lib.hydrate_from_index()
                     session = request["a"]
                     if session not in accounts.logins.values():
                         await asyncio.to_thread(comp_lib.disconnect)
@@ -562,7 +571,8 @@ def create_app(config: Config | None = None) -> web.Application:
                     session["lib_private"] = is_private_conn
                     session["lib_shared"] = is_shared_conn
                     session["library_id"] = connected_lib_id
-                    comp_lib.task = asyncio.create_task(comp_lib.scan())
+                    if not (hydrated and is_fresh):
+                        comp_lib.task = asyncio.create_task(comp_lib.scan())
                     return accounts.user_info_response(session)
 
                 proto = resolved_lib["protocol"]
@@ -627,18 +637,23 @@ def create_app(config: Config | None = None) -> web.Application:
             max_image_bytes=cfg.max_image_bytes,
             max_archive_bytes=cfg.max_archive_bytes,
             is_shared=is_shared_single,
+            db=db,
+            persist_index=not is_private_conn,
         )
-        try:
-            first = await asyncio.wait_for(asyncio.to_thread(lib.folder, lib.path), 20)
-        except Exception as exc:
-            asyncio.create_task(asyncio.to_thread(lib.disconnect))
-            err_name = type(exc).__name__.lower()
-            err_msg = str(exc).lower()
-            if "logon" in err_name or "auth" in err_name or "authentication" in err_msg:
-                return fail("登录失败，请检查账号和密码。")
-            if "denied" in err_name or "permission" in err_name or "denied" in err_msg:
-                return fail("该账号无权读取这个目录。")
-            return fail("连接失败，请检查路径、服务状态和账号权限。")
+        hydrated, is_fresh = lib.hydrate_from_index()
+        first = None
+        if not hydrated:
+            try:
+                first = await asyncio.wait_for(asyncio.to_thread(lib.folder, lib.path), 20)
+            except Exception as exc:
+                asyncio.create_task(asyncio.to_thread(lib.disconnect))
+                err_name = type(exc).__name__.lower()
+                err_msg = str(exc).lower()
+                if "logon" in err_name or "auth" in err_name or "authentication" in err_msg:
+                    return fail("登录失败，请检查账号和密码。")
+                if "denied" in err_name or "permission" in err_name or "denied" in err_msg:
+                    return fail("该账号无权读取这个目录。")
+                return fail("连接失败，请检查路径、服务状态和账号权限。")
 
         session = request["a"]
         if session not in accounts.logins.values():
@@ -688,7 +703,8 @@ def create_app(config: Config | None = None) -> web.Application:
                 save_pw,
                 is_private=is_private_conn,
             )
-        lib.task = asyncio.create_task(lib.scan(first))
+        if not (hydrated and is_fresh):
+            lib.task = asyncio.create_task(lib.scan(first))
         return accounts.user_info_response(session)
 
     async def handle_logout(request: web.Request) -> web.Response:

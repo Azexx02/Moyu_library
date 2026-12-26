@@ -85,10 +85,10 @@ class TestTranslation(unittest.IsolatedAsyncioTestCase):
     def test_run_local_ocr_uses_psm_11(self) -> None:
         from moyu.translate import run_local_ocr
 
-        calls: list[list[str]] = []
+        calls: list[tuple[list[str], dict[str, str] | None]] = []
 
-        def fake_run(cmd, **_kwargs):
-            calls.append(cmd)
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs.get("env")))
             return mock.Mock(
                 returncode=0,
                 stdout="level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n",
@@ -101,11 +101,15 @@ class TestTranslation(unittest.IsolatedAsyncioTestCase):
         ):
             run_local_ocr(_sample_png(), "jpn+jpn_vert+eng")
 
-        self.assertEqual(len(calls), 2)
-        for cmd in calls:
-            self.assertIn("--psm", cmd)
-            psm_idx = cmd.index("--psm")
-            self.assertEqual(cmd[psm_idx + 1], "11")
+        # Single fast full-page pass with OMP_THREAD_LIMIT=1
+        self.assertEqual(len(calls), 1)
+        cmd, env = calls[0]
+        self.assertIn("--psm", cmd)
+        self.assertEqual(cmd[cmd.index("--psm") + 1], "11")
+        self.assertIn("--oem", cmd)
+        self.assertEqual(cmd[cmd.index("--oem") + 1], "1")
+        self.assertIsNotNone(env)
+        self.assertEqual(env["OMP_THREAD_LIMIT"], "1")
 
     def _synthetic_manga_page_with_vertical_bubble(self) -> bytes:
         from PIL import ImageDraw
@@ -137,6 +141,41 @@ class TestTranslation(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(r, 230)
         self.assertGreater(b["x"], 50.0)
         self.assertLess(b["y"], 25.0)
+
+    def test_detect_speech_bubbles_handles_spiky_and_rejects_empty(self) -> None:
+        import math
+        from PIL import ImageDraw
+        from moyu.translate import detect_speech_bubbles
+
+        im = Image.new("RGB", (600, 800), (120, 120, 120))
+        draw = ImageDraw.Draw(im)
+        # 1. Spiky/starburst shout bubble with dark text strokes inside
+        cx, cy = 200, 260
+        pts = []
+        for i in range(28):
+            ang = i * (2.0 * math.pi / 28.0)
+            rad = 135 if i % 2 == 0 else 75
+            pts.append((cx + rad * math.cos(ang), cy + rad * math.sin(ang)))
+        draw.polygon(pts, fill=(252, 252, 248), outline=(15, 15, 15), width=4)
+        for yy in range(215, 305, 18):
+            draw.rectangle((178, yy, 222, yy + 10), fill=(20, 20, 20))
+        # 2. Empty white bubble with NO text inside (must be rejected)
+        draw.ellipse((380, 480, 520, 680), fill=(255, 255, 255), outline=(15, 15, 15), width=5)
+
+        bubbles = detect_speech_bubbles(im)
+        self.assertEqual(len(bubbles), 1)
+        self.assertLess(bubbles[0]["x"], 45.0)
+
+    def test_garbage_ocr_filter_rejects_artwork_noise(self) -> None:
+        from moyu.translate import _is_garbage_ocr_text
+
+        self.assertTrue(_is_garbage_ocr_text("!!!...", 95.0, in_bubble=False))
+        self.assertTrue(_is_garbage_ocr_text("|||///", 90.0, in_bubble=True))
+        self.assertTrue(_is_garbage_ocr_text("一", 65.0, in_bubble=False))
+        self.assertTrue(_is_garbage_ocr_text("ノ", 60.0, in_bubble=True))
+        self.assertTrue(_is_garbage_ocr_text("Hello", 40.0, in_bubble=False))
+        self.assertFalse(_is_garbage_ocr_text("おはよう", 78.0, in_bubble=True))
+        self.assertFalse(_is_garbage_ocr_text("Hello world", 82.0, in_bubble=False))
 
     def test_run_local_ocr_bubble_first_uses_psm_5_and_marks_in_bubble(self) -> None:
         from moyu.translate import run_local_ocr

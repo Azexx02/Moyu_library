@@ -54,7 +54,7 @@ def _resize_image(lib: Library, book: BookEntry, page: int) -> bytes:
         buf = io.BytesIO()
         rgb = im.convert("RGB")
         if _HAS_WEBP:
-            rgb.save(buf, "WEBP", quality=THUMB_QUALITY, method=2)
+            rgb.save(buf, "WEBP", quality=THUMB_QUALITY, method=1)
         else:
             rgb.save(buf, "JPEG", quality=THUMB_QUALITY)
         return buf.getvalue()
@@ -107,6 +107,7 @@ class ShelfService:
         self._disk_thumb_dir: Path | None = (
             db.state_dir / "thumb_cache" if hasattr(db, "state_dir") else None
         )
+        self._priv_items_cache: dict[str, set[str]] = {}
 
     def _disk_thumb_path(self, key: str, page: int) -> Path | None:
         if page != 0 or self._disk_thumb_dir is None:
@@ -287,16 +288,21 @@ class ShelfService:
         return {row[0] for row in rows}
 
     def private_item_keys(self, owner: str) -> set[str]:
+        cached = self._priv_items_cache.get(owner)
+        if cached is not None:
+            return set(cached)
         rows = self.db.execute(
             "SELECT item FROM private_items WHERE owner = ?", (owner,)
         )
-        return {row[0] for row in rows}
+        keys = {row[0] for row in rows}
+        self._priv_items_cache[owner] = keys
+        return set(keys)
 
     def is_item_private(self, owner: str, key: str) -> bool:
-        row = self.db.execute(
-            "SELECT 1 FROM private_items WHERE owner = ? AND item = ?", (owner, key)
-        ).fetchone()
-        return row is not None
+        cached = self._priv_items_cache.get(owner)
+        if cached is not None:
+            return key in cached
+        return key in self.private_item_keys(owner)
 
     def set_items_private(
         self,
@@ -343,6 +349,7 @@ class ShelfService:
                             "UPDATE bookmarks SET is_private = 0 WHERE owner = ? AND book = ?",
                             (owner, key),
                         )
+        self._priv_items_cache.pop(owner, None)
         return sorted(self.private_item_keys(owner))
 
     async def handle_private_items(self, request: web.Request) -> web.Response:
@@ -998,4 +1005,5 @@ class ShelfService:
                     )
                     imported["bookmarks"] += 1
 
+        self._priv_items_cache.pop(owner, None)
         return web.json_response({"ok": True, "imported": imported})

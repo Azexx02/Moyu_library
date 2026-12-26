@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import email.utils
 import http.client
 import io
 import ipaddress
@@ -64,6 +65,8 @@ class DirEntry:
     name: str
     is_dir: bool
     is_file: bool
+    mtime_ns: int = 0
+    size: int = 0
 
 
 def require_smbclient() -> Any:
@@ -461,11 +464,24 @@ class SMBBackend(StorageBackend):
         client = require_smbclient()
         entries: list[DirEntry] = []
         for entry in client.scandir(path, **self.opts):
+            is_dir = entry.is_dir(follow_symlinks=False)
+            is_file = entry.is_file(follow_symlinks=False)
+            mtime_ns = 0
+            size = 0
+            if is_file:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                    mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+                    size = int(st.st_size)
+                except Exception:
+                    pass
             entries.append(
                 DirEntry(
                     name=entry.name,
-                    is_dir=entry.is_dir(follow_symlinks=False),
-                    is_file=entry.is_file(follow_symlinks=False),
+                    is_dir=is_dir,
+                    is_file=is_file,
+                    mtime_ns=mtime_ns,
+                    size=size,
                 )
             )
         return entries
@@ -683,11 +699,24 @@ class LocalBackend(StorageBackend):
                         self._resolve(item.path)
                     except ValueError:
                         continue
+                is_dir = item.is_dir(follow_symlinks=False)
+                is_file = item.is_file(follow_symlinks=False)
+                mtime_ns = 0
+                size = 0
+                if is_file:
+                    try:
+                        st = item.stat(follow_symlinks=False)
+                        mtime_ns = int(st.st_mtime_ns)
+                        size = int(st.st_size)
+                    except OSError:
+                        pass
                 entries.append(
                     DirEntry(
                         name=item.name,
-                        is_dir=item.is_dir(follow_symlinks=False),
-                        is_file=item.is_file(follow_symlinks=False),
+                        is_dir=is_dir,
+                        is_file=is_file,
+                        mtime_ns=mtime_ns,
+                        size=size,
                     )
                 )
         return entries
@@ -971,7 +1000,9 @@ class WebDAVBackend(StorageBackend):
         target = path if path.endswith("/") else path + "/"
         propfind_body = (
             b'<?xml version="1.0" encoding="utf-8"?>'
-            b'<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>'
+            b'<d:propfind xmlns:d="DAV:"><d:prop>'
+            b'<d:resourcetype/><d:getcontentlength/><d:getlastmodified/>'
+            b'</d:prop></d:propfind>'
         )
         status, data = self._request(
             "PROPFIND",
@@ -1008,7 +1039,31 @@ class WebDAVBackend(StorageBackend):
                     ".//d:prop/d:resourcetype/d:collection", namespaces=_DAV_NS
                 )
             )
-            entries.append(DirEntry(name=name, is_dir=is_dir, is_file=not is_dir))
+            mtime_ns = 0
+            size = 0
+            if not is_dir:
+                len_els = response.xpath(".//d:prop/d:getcontentlength", namespaces=_DAV_NS)
+                if len_els and len_els[0].text:
+                    try:
+                        size = int(len_els[0].text.strip())
+                    except ValueError:
+                        pass
+                mod_els = response.xpath(".//d:prop/d:getlastmodified", namespaces=_DAV_NS)
+                if mod_els and mod_els[0].text:
+                    try:
+                        dt = email.utils.parsedate_to_datetime(mod_els[0].text.strip())
+                        mtime_ns = int(dt.timestamp() * 1_000_000_000)
+                    except Exception:
+                        pass
+            entries.append(
+                DirEntry(
+                    name=name,
+                    is_dir=is_dir,
+                    is_file=not is_dir,
+                    mtime_ns=mtime_ns,
+                    size=size,
+                )
+            )
         return entries
 
     def read_bytes(self, path: str, max_bytes: int) -> bytes:

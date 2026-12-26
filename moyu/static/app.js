@@ -1603,8 +1603,9 @@ function updateTransButtons() {
   const pages = getVisiblePages();
   const hasAny = pages.some((i) => pageTranslations.has(transKey(book[0], i)));
   const mode = getTransMode();
-  $("translateBtn").classList.toggle("active", autoTranslate);
-  $("translateBtn").textContent = autoTranslate ? "翻译:开" : "翻译";
+  $("translatePageBtn").classList.toggle("active", hasAny && showTranslation && !autoTranslate);
+  $("autoTranslateBtn").classList.toggle("active", autoTranslate);
+  $("autoTranslateBtn").textContent = autoTranslate ? "自动译:开" : "自动译";
   $("toggleTrans").hidden = !hasAny;
   $("retranslateBtn").hidden = !hasAny;
   $("transModeBtn").hidden = !hasAny;
@@ -1857,6 +1858,7 @@ async function runTranslate(force = false) {
   if (!book) return;
   const targetBook = book;
   const pages = getVisiblePages();
+  $("translatePageBtn").disabled = true;
   $("retranslateBtn").disabled = true;
   setTransStatus(force ? "重译中…" : "翻译中…");
   try {
@@ -1873,6 +1875,7 @@ async function runTranslate(force = false) {
   } catch (e) {
     setTransStatus("翻译失败：" + e.message, 4500);
   } finally {
+    $("translatePageBtn").disabled = false;
     $("retranslateBtn").disabled = false;
   }
 }
@@ -1888,7 +1891,8 @@ function setTransMode(mode) {
   updateTransButtons();
 }
 
-$("translateBtn").onclick = () => {
+$("translatePageBtn").onclick = () => runTranslate(false);
+$("autoTranslateBtn").onclick = () => {
   if (!book) return;
   autoTranslate = !autoTranslate;
   if (autoTranslate) {

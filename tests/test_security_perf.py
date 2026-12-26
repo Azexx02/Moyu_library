@@ -408,6 +408,69 @@ class TestSecurityAndPerf(unittest.IsolatedAsyncioTestCase):
             finally:
                 cache.clear()
 
+    async def test_library_index_hydration_and_incremental_archive_cache(self) -> None:
+        from moyu.db import Database
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            lib_dir = root / "books"
+            lib_dir.mkdir()
+            with zipfile.ZipFile(lib_dir / "vol1.cbz", "w") as zf:
+                zf.writestr("1.jpg", _make_jpeg("yellow"))
+                zf.writestr("2.jpg", _make_jpeg("cyan"))
+
+            db = Database(state_dir)
+            try:
+                # 1. Initial scan persists library_index + archive_meta_cache
+                lib1 = Library(LocalBackend(lib_dir), db=db, persist_index=True)
+                try:
+                    first = await asyncio.to_thread(lib1.folder, lib1.path)
+                    await lib1.scan(first)
+                    self.assertEqual(len(lib1.items), 1)
+                    self.assertEqual(lib1.items[0][1], "vol1.cbz")
+                finally:
+                    lib1.disconnect()
+
+                # 2. New Library instance hydrates instantly from SQLite index
+                lib2 = Library(LocalBackend(lib_dir), db=db, persist_index=True)
+                try:
+                    hydrated, is_fresh = lib2.hydrate_from_index(max_age_sec=300.0)
+                    self.assertTrue(hydrated)
+                    self.assertTrue(is_fresh)
+                    self.assertFalse(lib2.busy)
+                    self.assertEqual(len(lib2.items), 1)
+
+                    # 3. Incremental scan skips re-opening unchanged CBZ
+                    with mock.patch.object(
+                        lib2.backend, "open_archive_handle", wraps=lib2.backend.open_archive_handle
+                    ) as mock_open:
+                        first2 = await asyncio.to_thread(lib2.folder, lib2.path)
+                        await lib2.scan(first2)
+                        self.assertEqual(mock_open.call_count, 0)
+                        self.assertEqual(len(lib2.items), 1)
+                finally:
+                    lib2.disconnect()
+
+                # 4. Private library (persist_index=False) NEVER writes to SQLite index/cache
+                priv_dir = root / "priv"
+                priv_dir.mkdir()
+                with zipfile.ZipFile(priv_dir / "secret.cbz", "w") as zf:
+                    zf.writestr("1.jpg", _make_jpeg("black"))
+                lib_priv = Library(LocalBackend(priv_dir), db=db, persist_index=False)
+                try:
+                    first_p = await asyncio.to_thread(lib_priv.folder, lib_priv.path)
+                    await lib_priv.scan(first_p)
+                    self.assertIsNone(db.get_library_index(lib_priv.path))
+                    row_cnt = db.execute(
+                        "SELECT COUNT(*) FROM archive_meta_cache WHERE path LIKE '%secret.cbz%'"
+                    ).fetchone()[0]
+                    self.assertEqual(row_cnt, 0)
+                finally:
+                    lib_priv.disconnect()
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

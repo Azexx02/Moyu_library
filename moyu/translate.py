@@ -10,6 +10,7 @@ import io
 import ipaddress
 import json
 import logging
+import os
 import re
 import secrets
 import shutil
@@ -23,7 +24,7 @@ from typing import Any
 
 import aiohttp
 from aiohttp import web
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 from moyu.accounts import fail
 from moyu.config import Config
@@ -40,6 +41,26 @@ _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 _HAS_CONTENT_RE = re.compile(r"[A-Za-z0-9\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 _OCR_LANG_RE = re.compile(r"^[A-Za-z0-9_+-]{2,64}$")
 _NEWLINES_RE = re.compile(r"[\r\n]+")
+_GARBAGE_ONLY_RE = re.compile(
+    r"""^[\s\W_0-9|lI!¡\-—–_=~`'":;.,/\\()\[\]{}<>*+#@^]+$"""
+)
+_NOISY_SINGLE_CHARS = frozenset("一二三ノヽゝー丨亅丶丿乙口ロハニトメソンくへつしいlI|1")
+
+
+def _is_garbage_ocr_text(text: str, avg_conf: float, in_bubble: bool) -> bool:
+    cleaned = text.strip()
+    if not cleaned:
+        return True
+    if _GARBAGE_ONLY_RE.match(cleaned):
+        return True
+    if len(cleaned) == 1 and cleaned in _NOISY_SINGLE_CHARS and avg_conf < 78.0:
+        return True
+    min_avg = 52.0 if in_bubble else 64.0
+    if avg_conf < min_avg:
+        return True
+    if not in_bubble and len(cleaned) == 1 and not _CJK_RE.search(cleaned):
+        return True
+    return False
 
 _MT_MIN_INTERVAL: dict[str, float] = {
     "deeplx": 1.1,
@@ -275,7 +296,7 @@ def _order_cluster_tokens(tokens: list[dict[str, Any]], cw: int, ch: int) -> lis
 
 
 def parse_tesseract_tsv(
-    tsv_text: str, img_w: int, img_h: int, min_conf: float = 45.0
+    tsv_text: str, img_w: int, img_h: int, min_conf: float = 58.0
 ) -> list[dict[str, Any]]:
     """Cluster Tesseract TSV tokens spatially into compact comic speech-bubble boxes."""
     if img_w <= 0 or img_h <= 0:
@@ -375,7 +396,8 @@ def parse_tesseract_tsv(
         orig = _join_tokens(_order_cluster_tokens(grp["tokens"], cw, ch))
         if not orig:
             continue
-        if len(orig) == 1 and not _CJK_RE.search(orig):
+        avg_conf = sum(t["conf"] for t in grp["tokens"]) / max(1, len(grp["tokens"]))
+        if _is_garbage_ocr_text(orig, avg_conf, in_bubble=False):
             continue
         x = _clamp(grp["x1"] / img_w * 100.0, 0.0, 98.0)
         y = _clamp(grp["y1"] / img_h * 100.0, 0.0, 98.0)
@@ -397,13 +419,19 @@ def parse_tesseract_tsv(
 
 
 def _invoke_tesseract(exe: str, img_path: Path, lang: str, psm: str = "11") -> str:
+    env = {
+        **os.environ,
+        "OMP_THREAD_LIMIT": "1",
+        "OMP_WAIT_POLICY": "PASSIVE",
+    }
     proc = subprocess.run(
-        [exe, str(img_path), "stdout", "-l", lang, "--psm", psm, "tsv"],
+        [exe, str(img_path), "stdout", "-l", lang, "--oem", "1", "--psm", psm, "tsv"],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=30,
+        env=env,
     )
     if proc.returncode != 0:
         err_line = (proc.stderr or "").strip().splitlines()
@@ -413,69 +441,94 @@ def _invoke_tesseract(exe: str, img_path: Path, lang: str, psm: str = "11") -> s
 
 
 def detect_speech_bubbles(im_rgb: Image.Image) -> list[dict[str, Any]]:
-    """Detect enclosed bright comic speech bubbles with dark text inside (pure Python + Pillow)."""
+    """Detect regular and irregular/spiky comic speech bubbles with verified text strokes."""
     orig_w, orig_h = im_rgb.size
     if orig_w < 80 or orig_h < 80:
         return []
 
     longest = max(orig_w, orig_h)
-    scale = min(1.0, 480.0 / float(longest))
+    scale = min(1.0, 360.0 / float(longest))
     sw = max(1, int(round(orig_w * scale)))
     sh = max(1, int(round(orig_h * scale)))
     small_gray = im_rgb.convert("L").resize((sw, sh), Image.Resampling.BILINEAR)
-    px = small_gray.load()
+    # C-speed median filter suppresses halftone/screentone dots
+    clean_gray = small_gray.filter(ImageFilter.MedianFilter(size=3))
+    # C-speed MinFilter dilates dark ink outlines to seal 1-3px breaks in spiky/open bubbles
+    sealed_gray = clean_gray.filter(ImageFilter.MinFilter(size=3))
+    orig_bytes = small_gray.tobytes()
+    sealed_bytes = sealed_gray.tobytes()
+
     total = sw * sh
-    bright_thr = 212
-
+    bright_thr = 196
     visited = bytearray(total)
-    q: deque[tuple[int, int]] = deque()
+    q: deque[int] = deque()
 
-    # Flood-fill outer bright margins / gutters so only enclosed bubbles remain
+    # Flood-fill outer bright margins / gutters on the gap-sealed mask
     for x in range(sw):
-        if px[x, 0] >= bright_thr and not visited[x]:
+        if sealed_bytes[x] >= bright_thr and not visited[x]:
             visited[x] = 1
-            q.append((x, 0))
+            q.append(x)
         bot = (sh - 1) * sw + x
-        if px[x, sh - 1] >= bright_thr and not visited[bot]:
+        if sealed_bytes[bot] >= bright_thr and not visited[bot]:
             visited[bot] = 1
-            q.append((x, sh - 1))
+            q.append(bot)
     for y in range(1, sh - 1):
         left_idx = y * sw
-        if px[0, y] >= bright_thr and not visited[left_idx]:
+        if sealed_bytes[left_idx] >= bright_thr and not visited[left_idx]:
             visited[left_idx] = 1
-            q.append((0, y))
+            q.append(left_idx)
         right_idx = left_idx + sw - 1
-        if px[sw - 1, y] >= bright_thr and not visited[right_idx]:
+        if sealed_bytes[right_idx] >= bright_thr and not visited[right_idx]:
             visited[right_idx] = 1
-            q.append((sw - 1, y))
+            q.append(right_idx)
 
     while q:
-        cx, cy = q.popleft()
-        for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
-            if 0 <= nx < sw and 0 <= ny < sh:
-                idx = ny * sw + nx
-                if not visited[idx] and px[nx, ny] >= bright_thr:
-                    visited[idx] = 1
-                    q.append((nx, ny))
+        idx = q.popleft()
+        cx = idx % sw
+        if cx > 0:
+            n = idx - 1
+            if not visited[n] and sealed_bytes[n] >= bright_thr:
+                visited[n] = 1
+                q.append(n)
+        if cx + 1 < sw:
+            n = idx + 1
+            if not visited[n] and sealed_bytes[n] >= bright_thr:
+                visited[n] = 1
+                q.append(n)
+        if idx >= sw:
+            n = idx - sw
+            if not visited[n] and sealed_bytes[n] >= bright_thr:
+                visited[n] = 1
+                q.append(n)
+        if idx + sw < total:
+            n = idx + sw
+            if not visited[n] and sealed_bytes[n] >= bright_thr:
+                visited[n] = 1
+                q.append(n)
 
-    min_area = total * 0.0025
-    max_area = total * 0.18
+    min_area = max(120, int(total * 0.0022))
+    max_area = int(total * 0.18)
+    inv = 1.0 / scale
     candidates: list[dict[str, Any]] = []
+    # Reusable visited tracker for dark-ink component verification
+    dark_seen = bytearray(total)
+    ink_q: deque[int] = deque()
 
     for y in range(1, sh - 1):
         row_off = y * sw
         for x in range(1, sw - 1):
-            idx = row_off + x
-            if visited[idx] or px[x, y] < bright_thr:
+            start_idx = row_off + x
+            if visited[start_idx] or sealed_bytes[start_idx] < bright_thr:
                 continue
-            visited[idx] = 1
-            q.append((x, y))
-            area = 0
+            visited[start_idx] = 1
+            q.append(start_idx)
+            comp_indices: list[int] = []
             x1 = x2 = x
             y1 = y2 = y
             while q:
-                cx, cy = q.popleft()
-                area += 1
+                cidx = q.popleft()
+                comp_indices.append(cidx)
+                cy, cx = divmod(cidx, sw)
                 if cx < x1:
                     x1 = cx
                 elif cx > x2:
@@ -484,20 +537,28 @@ def detect_speech_bubbles(im_rgb: Image.Image) -> list[dict[str, Any]]:
                     y1 = cy
                 elif cy > y2:
                     y2 = cy
-                for dy in (-1, 0, 1):
-                    ny = cy + dy
-                    if 0 <= ny < sh:
-                        noff = ny * sw
-                        for dx in (-1, 0, 1):
-                            if dx == 0 and dy == 0:
-                                continue
-                            nx = cx + dx
-                            if 0 <= nx < sw:
-                                nidx = noff + nx
-                                if not visited[nidx] and px[nx, ny] >= bright_thr:
-                                    visited[nidx] = 1
-                                    q.append((nx, ny))
+                if cx > 0:
+                    n = cidx - 1
+                    if not visited[n] and sealed_bytes[n] >= bright_thr:
+                        visited[n] = 1
+                        q.append(n)
+                if cx + 1 < sw:
+                    n = cidx + 1
+                    if not visited[n] and sealed_bytes[n] >= bright_thr:
+                        visited[n] = 1
+                        q.append(n)
+                if cy > 0:
+                    n = cidx - sw
+                    if not visited[n] and sealed_bytes[n] >= bright_thr:
+                        visited[n] = 1
+                        q.append(n)
+                if cy + 1 < sh:
+                    n = cidx + sw
+                    if not visited[n] and sealed_bytes[n] >= bright_thr:
+                        visited[n] = 1
+                        q.append(n)
 
+            area = len(comp_indices)
             if area < min_area or area > max_area:
                 continue
             bw = x2 - x1 + 1
@@ -508,27 +569,147 @@ def detect_speech_bubbles(im_rgb: Image.Image) -> list[dict[str, Any]]:
             if aspect > 5.0:
                 continue
             fill_ratio = area / float(bw * bh)
-            if fill_ratio < 0.42:
+            # Relaxed lower bound (0.22) accommodates irregular/spiky shout & cloud bubbles
+            if fill_ratio < 0.22:
                 continue
 
-            # Verify dark ink (text strokes) exists inside inner 78% of bubble
-            ix1 = x1 + int(bw * 0.11)
-            ix2 = max(ix1 + 1, x2 - int(bw * 0.11))
-            iy1 = y1 + int(bh * 0.11)
-            iy2 = max(iy1 + 1, y2 - int(bh * 0.11))
-            dark = 0
-            inner_total = 0
-            for yy in range(iy1, iy2 + 1):
-                for xx in range(ix1, ix2 + 1):
-                    inner_total += 1
-                    if px[xx, yy] < 140:
-                        dark += 1
-            dark_ratio = dark / float(max(1, inner_total))
-            if not (0.015 <= dark_ratio <= 0.55):
+            # True topological hole-fill on the local (bw+2)x(bh+2) crop:
+            # Everything enclosed by comp_set (including thick dark text strokes of ANY thickness)
+            # becomes interior, while the outer black outline, spikes, tails, and background stay outside!
+            comp_set = set(comp_indices)
+            lw = bw + 2
+            lh = bh + 2
+            l_total = lw * lh
+            ext_visited = bytearray(l_total)
+            ext_q: deque[int] = deque()
+
+            def _is_comp_local(lx: int, ly: int) -> bool:
+                gx = x1 - 1 + lx
+                gy = y1 - 1 + ly
+                if gx < 0 or gx >= sw or gy < 0 or gy >= sh:
+                    return False
+                return (gy * sw + gx) in comp_set
+
+            for lx in range(lw):
+                top_li = lx
+                if not _is_comp_local(lx, 0) and not ext_visited[top_li]:
+                    ext_visited[top_li] = 1
+                    ext_q.append(top_li)
+                bot_li = (lh - 1) * lw + lx
+                if not _is_comp_local(lx, lh - 1) and not ext_visited[bot_li]:
+                    ext_visited[bot_li] = 1
+                    ext_q.append(bot_li)
+            for ly in range(1, lh - 1):
+                left_li = ly * lw
+                if not _is_comp_local(0, ly) and not ext_visited[left_li]:
+                    ext_visited[left_li] = 1
+                    ext_q.append(left_li)
+                right_li = left_li + lw - 1
+                if not _is_comp_local(lw - 1, ly) and not ext_visited[right_li]:
+                    ext_visited[right_li] = 1
+                    ext_q.append(right_li)
+
+            while ext_q:
+                li = ext_q.popleft()
+                ly, lx = divmod(li, lw)
+                if lx > 0:
+                    nli = li - 1
+                    if not ext_visited[nli] and not _is_comp_local(lx - 1, ly):
+                        ext_visited[nli] = 1
+                        ext_q.append(nli)
+                if lx + 1 < lw:
+                    nli = li + 1
+                    if not ext_visited[nli] and not _is_comp_local(lx + 1, ly):
+                        ext_visited[nli] = 1
+                        ext_q.append(nli)
+                if ly > 0:
+                    nli = li - lw
+                    if not ext_visited[nli] and not _is_comp_local(lx, ly - 1):
+                        ext_visited[nli] = 1
+                        ext_q.append(nli)
+                if ly + 1 < lh:
+                    nli = li + lw
+                    if not ext_visited[nli] and not _is_comp_local(lx, ly + 1):
+                        ext_visited[nli] = 1
+                        ext_q.append(nli)
+
+            interior_indices: set[int] = set()
+            bright_vals: list[int] = []
+            for ly in range(1, lh - 1):
+                gy = y1 - 1 + ly
+                sroff = gy * sw
+                lroff = ly * lw
+                for lx in range(1, lw - 1):
+                    li = lroff + lx
+                    if ext_visited[li]:
+                        continue
+                    gidx = sroff + (x1 - 1 + lx)
+                    interior_indices.add(gidx)
+                    v = orig_bytes[gidx]
+                    if v >= bright_thr:
+                        bright_vals.append(v)
+
+            inner_area = len(interior_indices)
+            if inner_area < 40:
+                continue
+            if bright_vals:
+                bright_vals.sort()
+                bg_med = bright_vals[len(bright_vals) // 2]
+            else:
+                bg_med = 245
+
+            dark_set: set[int] = set()
+            for gidx in interior_indices:
+                v = orig_bytes[gidx]
+                if v < 145 and (bg_med - v) >= 65:
+                    dark_set.add(gidx)
+
+            dark_ratio = len(dark_set) / float(inner_area)
+            if not (0.012 <= dark_ratio <= 0.48):
                 continue
 
-            # Map back to original image pixels and compute inset rendering box
-            inv = 1.0 / scale
+            # Count 4-connected dark ink components (glyph strokes) to reject empty/noise bubbles
+            glyph_comps = 0
+            max_comp_size = 0
+            dx1, dy1, dx2, dy2 = sw, sh, 0, 0
+            for pidx in dark_set:
+                if dark_seen[pidx]:
+                    continue
+                dark_seen[pidx] = 1
+                ink_q.append(pidx)
+                csize = 0
+                while ink_q:
+                    k = ink_q.popleft()
+                    csize += 1
+                    ky, kx = divmod(k, sw)
+                    if kx < dx1:
+                        dx1 = kx
+                    if kx > dx2:
+                        dx2 = kx
+                    if ky < dy1:
+                        dy1 = ky
+                    if ky > dy2:
+                        dy2 = ky
+                    for nk in (k - 1, k + 1, k - sw, k + sw):
+                        if nk in dark_set and not dark_seen[nk]:
+                            dark_seen[nk] = 1
+                            ink_q.append(nk)
+                glyph_comps += 1
+                if csize > max_comp_size:
+                    max_comp_size = csize
+            for pidx in dark_set:
+                dark_seen[pidx] = 0
+
+            if glyph_comps < 2 and max_comp_size < max(6, int(inner_area * 0.03)):
+                continue
+
+            # Expand slightly around detected ink strokes (keep inside bubble bbox)
+            pad_s = 2
+            tx1 = max(x1, dx1 - pad_s)
+            ty1 = max(y1, dy1 - pad_s)
+            tx2 = min(x2, dx2 + pad_s)
+            ty2 = min(y2, dy2 + pad_s)
+
             ox1 = max(0, int(round(x1 * inv)))
             oy1 = max(0, int(round(y1 * inv)))
             ox2 = min(orig_w, int(round((x2 + 1) * inv)))
@@ -538,20 +719,43 @@ def detect_speech_bubbles(im_rgb: Image.Image) -> list[dict[str, Any]]:
             if ow < 24 or oh < 24:
                 continue
 
+            # Tight display box based on actual bubble interior
+            tox1 = max(0, int(round(tx1 * inv)))
+            toy1 = max(0, int(round(ty1 * inv)))
+            tox2 = min(orig_w, int(round((tx2 + 1) * inv)))
+            toy2 = min(orig_h, int(round((ty2 + 1) * inv)))
+
+            # Build small component mask at 360px scale so OCR sees pure white outside bubble interior
+            mask_w = tx2 - tx1 + 1
+            mask_h = ty2 - ty1 + 1
+            mask_img = Image.new("L", (mask_w, mask_h), 0)
+            m_data = bytearray(mask_w * mask_h)
+            for my in range(mask_h):
+                sy = ty1 + my
+                sroff = sy * sw
+                mroff = my * mask_w
+                for mx in range(mask_w):
+                    sx = tx1 + mx
+                    sidx = sroff + sx
+                    if sidx in interior_indices:
+                        m_data[mroff + mx] = 255
+            mask_img.frombytes(bytes(m_data))
+            mask_img = mask_img.filter(ImageFilter.MaxFilter(size=3))
+
             # Sample median bright RGB color inside the bubble
-            crop_rgb = im_rgb.crop((ox1, oy1, ox2, oy2))
-            step = max(1, int(max(ow, oh) / 24))
+            crop_rgb = im_rgb.crop((tox1, toy1, tox2, toy2))
+            cw_r, ch_r = crop_rgb.size
+            step = max(1, int(max(cw_r, ch_r) / 16))
             rs: list[int] = []
             gs: list[int] = []
             bs: list[int] = []
-            cpx = crop_rgb.load()
-            for yy in range(0, oh, step):
-                for xx in range(0, ow, step):
-                    r, g, b = cpx[xx, yy][:3]
-                    if (r + g + b) >= 540:
-                        rs.append(r)
-                        gs.append(g)
-                        bs.append(b)
+            c_bytes = crop_rgb.resize((max(1, cw_r // step), max(1, ch_r // step))).tobytes()
+            for ci in range(0, len(c_bytes) - 2, 3):
+                r, g, b = c_bytes[ci], c_bytes[ci + 1], c_bytes[ci + 2]
+                if (r + g + b) >= 540:
+                    rs.append(r)
+                    gs.append(g)
+                    bs.append(b)
             if rs:
                 rs.sort()
                 gs.sort()
@@ -561,30 +765,32 @@ def detect_speech_bubbles(im_rgb: Image.Image) -> list[dict[str, Any]]:
             else:
                 bg_hex = "#ffffff"
 
-            inset_x = ow * 0.08
-            inset_y = oh * 0.08
-            bx = _clamp((ox1 + inset_x) / orig_w * 100.0, 0.0, 96.0)
-            by = _clamp((oy1 + inset_y) / orig_h * 100.0, 0.0, 96.0)
-            bw_pct = _clamp((ow - 2 * inset_x) / orig_w * 100.0, 3.0, min(44.0, 100.0 - bx))
-            bh_pct = _clamp((oh - 2 * inset_y) / orig_h * 100.0, 3.0, min(46.0, 100.0 - by))
+            bx = _clamp(tox1 / orig_w * 100.0, 0.0, 96.0)
+            by = _clamp(toy1 / orig_h * 100.0, 0.0, 96.0)
+            bw_pct = _clamp((tox2 - tox1) / orig_w * 100.0, 3.0, min(44.0, 100.0 - bx))
+            bh_pct = _clamp((toy2 - toy1) / orig_h * 100.0, 3.0, min(46.0, 100.0 - by))
             candidates.append(
                 {
-                    "crop": (ox1, oy1, ox2, oy2),
+                    "crop": (tox1, toy1, tox2, toy2),
+                    "bubble_rect": (ox1, oy1, ox2, oy2),
+                    "mask": mask_img,
                     "x": round(bx, 2),
                     "y": round(by, 2),
                     "w": round(bw_pct, 2),
                     "h": round(bh_pct, 2),
-                    "vertical": bool(bh > bw * 1.15),
+                    "vertical": bool(oh > ow * 1.15),
                     "bg": bg_hex,
                     "area": area,
                 }
             )
 
     candidates.sort(key=lambda c: -c["area"])
-    return candidates[:24]
+    return candidates[:16]
 
 
-def _extract_bubble_text(tsv_text: str, cw: int, ch: int, min_conf: float = 40.0) -> str:
+def _extract_bubble_text(
+    tsv_text: str, cw: int, ch: int, min_conf: float = 42.0
+) -> tuple[str, float]:
     tokens: list[dict[str, Any]] = []
     lines = tsv_text.splitlines()
     for row in lines[1:]:
@@ -612,16 +818,17 @@ def _extract_bubble_text(tsv_text: str, cw: int, ch: int, min_conf: float = 40.0
             }
         )
     if not tokens:
-        return ""
+        return "", 0.0
     ordered = _order_cluster_tokens(tokens, cw, ch)
     orig = _join_tokens(ordered)
-    if len(orig) == 1 and not _CJK_RE.search(orig):
-        return ""
-    return orig
+    avg_conf = sum(t["conf"] for t in tokens) / len(tokens)
+    if _is_garbage_ocr_text(orig, avg_conf, in_bubble=True):
+        return "", 0.0
+    return orig, avg_conf
 
 
 def run_local_ocr(image_bytes: bytes, ocr_lang: str) -> list[dict[str, Any]]:
-    """Run bubble-first local Tesseract OCR with sparse full-page fallback."""
+    """Run masked irregular-bubble-first local Tesseract OCR with fast single-pass fallback."""
     exe = shutil.which("tesseract")
     if not exe:
         raise ValueError(
@@ -637,28 +844,45 @@ def run_local_ocr(image_bytes: bytes, ocr_lang: str) -> list[dict[str, Any]]:
 
     with Image.open(io.BytesIO(image_bytes)) as raw_im:
         im_rgb = ImageOps.exif_transpose(raw_im).convert("RGB")
+        orig_w, orig_h = im_rgb.size
         bubbles = detect_speech_bubbles(im_rgb)
 
         blocks: list[dict[str, Any]] = []
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
 
-            # Pass 1: Isolated per-bubble OCR (inspired by BallonsTranslator / manga-image-translator)
+            # Pass 1: Isolated masked-interior per-bubble OCR
             for idx, bubble in enumerate(bubbles):
                 ox1, oy1, ox2, oy2 = bubble["crop"]
                 crop = im_rgb.crop((ox1, oy1, ox2, oy2)).convert("L")
                 crop = ImageOps.autocontrast(crop, cutoff=1)
                 cw, ch = crop.size
+                mask_img = bubble.get("mask")
+                if mask_img is not None:
+                    scaled_mask = mask_img.resize((cw, ch), Image.Resampling.NEAREST)
+                    white_bg = Image.new("L", (cw, ch), 255)
+                    crop = Image.composite(crop, white_bg, scaled_mask)
                 longest_crop = max(cw, ch)
-                if 0 < longest_crop < 260:
-                    sc = min(3.0, 260.0 / longest_crop)
+                if 0 < longest_crop < 180:
+                    sc = min(2.5, 240.0 / longest_crop)
                     crop = crop.resize(
                         (max(1, int(cw * sc)), max(1, int(ch * sc))),
                         Image.Resampling.LANCZOS,
                     )
                     cw, ch = crop.size
+                elif longest_crop > 640:
+                    sc = 640.0 / longest_crop
+                    crop = crop.resize(
+                        (max(1, int(cw * sc)), max(1, int(ch * sc))),
+                        Image.Resampling.BILINEAR,
+                    )
+                    cw, ch = crop.size
+
+                # Clean 12px white border padding helps Tesseract segment tight bubble text
+                padded = Image.new("L", (cw + 24, ch + 24), 255)
+                padded.paste(crop, (12, 12))
                 crop_path = tmp_dir / f"b{idx}.png"
-                crop.save(crop_path, "PNG")
+                padded.save(crop_path, "PNG", compress_level=1)
                 use_vert = bool(bubble["vertical"] and "jpn_vert" in lang_parts)
                 try:
                     tsv = _invoke_tesseract(
@@ -667,7 +891,9 @@ def run_local_ocr(image_bytes: bytes, ocr_lang: str) -> list[dict[str, Any]]:
                         "jpn_vert" if use_vert else horiz_lang,
                         psm="5" if use_vert else "6",
                     )
-                    orig = _extract_bubble_text(tsv, cw, ch, min_conf=40.0)
+                    orig, _conf = _extract_bubble_text(
+                        tsv, cw + 24, ch + 24, min_conf=42.0
+                    )
                 except Exception:
                     continue
                 if not orig:
@@ -687,31 +913,38 @@ def run_local_ocr(image_bytes: bytes, ocr_lang: str) -> list[dict[str, Any]]:
                     }
                 )
 
-            # Pass 2: Full-page sparse fallback for unboxed/floating text
+            # Pass 2: Single fast full-page sparse fallback (max 1280px, Pass 1 rects masked white)
             im = im_rgb.convert("L")
             im = ImageOps.autocontrast(im, cutoff=1)
             longest = max(im.width, im.height)
-            if 0 < longest < 1800:
-                scale = min(2.0, 1800.0 / longest)
+            scale_fb = 1.0
+            if longest > 1280:
+                scale_fb = 1280.0 / float(longest)
                 im = im.resize(
-                    (max(1, int(im.width * scale)), max(1, int(im.height * scale))),
-                    Image.Resampling.LANCZOS,
+                    (max(1, int(im.width * scale_fb)), max(1, int(im.height * scale_fb))),
+                    Image.Resampling.BILINEAR,
                 )
+            elif 0 < longest < 900:
+                scale_fb = min(1.6, 1100.0 / float(longest))
+                im = im.resize(
+                    (max(1, int(im.width * scale_fb)), max(1, int(im.height * scale_fb))),
+                    Image.Resampling.BILINEAR,
+                )
+
+            if blocks:
+                draw = ImageDraw.Draw(im)
+                for blk in blocks:
+                    rx1 = int(blk["x"] / 100.0 * im.width)
+                    ry1 = int(blk["y"] / 100.0 * im.height)
+                    rx2 = int((blk["x"] + blk["w"]) / 100.0 * im.width)
+                    ry2 = int((blk["y"] + blk["h"]) / 100.0 * im.height)
+                    draw.rectangle((rx1, ry1, rx2, ry2), fill=255)
+
             img_w, img_h = im.size
             img_path = tmp_dir / "page.png"
-            im.save(img_path, "PNG")
+            im.save(img_path, "PNG", compress_level=1)
             primary_tsv = _invoke_tesseract(exe, img_path, lang, psm="11")
-            fallback_blocks = parse_tesseract_tsv(primary_tsv, img_w, img_h)
-
-            if "jpn_vert" in lang_parts and lang != "jpn_vert":
-                try:
-                    vert_tsv = _invoke_tesseract(exe, img_path, "jpn_vert", psm="11")
-                    vert_blocks = parse_tesseract_tsv(vert_tsv, img_w, img_h)
-                    for vb in vert_blocks:
-                        if all(_bbox_iou(vb, existing) < 0.25 for existing in fallback_blocks):
-                            fallback_blocks.append(vb)
-                except Exception:
-                    pass
+            fallback_blocks = parse_tesseract_tsv(primary_tsv, img_w, img_h, min_conf=62.0)
 
             for fb in fallback_blocks:
                 if all(_bbox_iou(fb, existing) < 0.20 for existing in blocks):
@@ -825,6 +1058,7 @@ class TranslationService:
         self.db = db
         self.config = config
         self._limit = asyncio.Semaphore(2)
+        self._ocr_sem = asyncio.Semaphore(1)
         self._mt_lock = asyncio.Lock()
         self._mt_last_ts = 0.0
         self._inflight_pages: dict[tuple[str, int, str, str], asyncio.Task[dict[str, Any]]] = {}
@@ -1384,7 +1618,8 @@ class TranslationService:
         engine = cfg.engine
         async with self._limit:
             if engine == "ocr_mt":
-                regions = await asyncio.to_thread(run_local_ocr, image_bytes, cfg.ocr_lang)
+                async with self._ocr_sem:
+                    regions = await asyncio.to_thread(run_local_ocr, image_bytes, cfg.ocr_lang)
                 if not regions:
                     result: dict[str, Any] = {"mode": "blocks", "blocks": []}
                 else:

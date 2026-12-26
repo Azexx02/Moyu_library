@@ -67,6 +67,9 @@ async def _parse_json(request: web.Request) -> dict[str, Any]:
     return data
 
 
+_USER_CACHE_TTL = 5.0
+
+
 class AccountService:
     """Manages site accounts, sessions, password changes, and NAS credential history."""
 
@@ -79,6 +82,26 @@ class AccountService:
         self.logins: dict[str, dict[str, Any]] = {}
         self.auth_limit = asyncio.Semaphore(2)
         self.tries: dict[str, list[float]] = collections.defaultdict(list)
+        self._user_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+    def _invalidate_user_cache(self, name: str | None = None) -> None:
+        if name is None:
+            self._user_cache.clear()
+        else:
+            self._user_cache.pop(name, None)
+
+    def _get_user_cached(self, name: str) -> dict[str, Any] | None:
+        now = time.monotonic()
+        entry = self._user_cache.get(name)
+        if entry is not None and (now - entry[0]) < _USER_CACHE_TTL:
+            return entry[1]
+        row = self.db.execute("SELECT * FROM users WHERE name = ?", (name,)).fetchone()
+        if not row:
+            self._user_cache.pop(name, None)
+            return None
+        user_dict = dict(row)
+        self._user_cache[name] = (now, user_dict)
+        return user_dict
 
     def _ensure_normal_dek(self, user_row: Any, pw_key: Fernet) -> tuple[bytes, Fernet]:
         wrapped = user_row["normal_key_by_pw"]
@@ -157,6 +180,7 @@ class AccountService:
             ),
         )
         self.db.commit()
+        self._invalidate_user_cache(name)
 
     def get_user(self, name: str) -> Any:
         return self.db.execute("SELECT * FROM users WHERE name = ?", (name,)).fetchone()
@@ -281,7 +305,7 @@ class AccountService:
         if time.time() > session["until"]:
             self.revoke_session(token)
             return False
-        user = self.get_user(session["name"])
+        user = self._get_user_cached(session["name"])
         if not user or not user["active"]:
             return False
         session["last_seen"] = time.time()
@@ -313,6 +337,7 @@ class AccountService:
                 "WHERE owner = ? AND COALESCE(is_private, 0) = 0 AND pw_scope = 'normal'",
                 (name,),
             )
+        self._invalidate_user_cache(name)
 
     def user_info_response(self, session: dict[str, Any]) -> web.Response:
         from moyu.libraries import effective_user_local_roots
@@ -524,6 +549,7 @@ class AccountService:
                     "WHERE name = ?",
                     (salt, verifier, new_pw_key.encrypt(dek), owner),
                 )
+            self._invalidate_user_cache(owner)
 
             session["key"] = dek_fernet
             for tok, active in list(self.logins.items()):
@@ -572,7 +598,7 @@ class AccountService:
                         return fail(str(exc), 400)
                 salt = os.urandom(16)
                 async with self.auth_limit:
-                    verifier, _ = await asyncio.to_thread(
+                    verifier, pw_key = await asyncio.to_thread(
                         derive_credentials, payload["pw"], salt
                     )
                 self.db.execute(
@@ -585,12 +611,11 @@ class AccountService:
                         verifier,
                         int(bool(payload.get("editor"))),
                         raw_roots,
-                        derive_credentials(payload["pw"], salt)[1].encrypt(
-                            Fernet.generate_key()
-                        ),
+                        pw_key.encrypt(Fernet.generate_key()),
                     ),
                 )
                 self.db.commit()
+                self._invalidate_user_cache(name)
                 if raw_home_path and self.library_sources is not None:
                     self.library_sources.create_default_home_for_user(
                         name, custom_path=raw_home_path
@@ -661,6 +686,7 @@ class AccountService:
                 else:
                     self.db.execute(_TOGGLE_SQL[action], (name,))
                     self.db.commit()
+                self._invalidate_user_cache(name)
                 for tok, active in list(self.logins.items()):
                     if active["name"] == name:
                         self.revoke_session(tok)
@@ -768,6 +794,7 @@ class AccountService:
                     ") AND pw_scope = 'private'",
                     (owner,),
                 )
+            self._invalidate_user_cache(owner)
             for tok, active in list(self.logins.items()):
                 if (
                     active["name"] == owner
@@ -876,6 +903,7 @@ class AccountService:
                 "normal_key_by_priv = ? WHERE name = ?",
                 (priv_salt, priv_verifier, new_priv_key.encrypt(dek), owner),
             )
+        self._invalidate_user_cache(owner)
 
         if session.get("private_mode"):
             session["private_key"] = new_priv_key
