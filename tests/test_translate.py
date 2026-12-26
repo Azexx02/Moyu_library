@@ -410,6 +410,7 @@ class TestTranslation(unittest.IsolatedAsyncioTestCase):
                         res, ["ZH:おはよう", "ZH:こんにちは", "ZH:ありがとう", "ZH:さようなら"]
                     )
                 finally:
+                    await svc.close()
                     db.close()
 
     async def test_deeplx_retries_on_http_429_and_json_429(self) -> None:
@@ -450,6 +451,7 @@ class TestTranslation(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(res, ["早上好"])
                     self.assertEqual(calls, 3)
                 finally:
+                    await svc.close()
                     db.close()
 
     async def test_deeplx_exhausted_429_reports_friendly_error(self) -> None:
@@ -488,6 +490,7 @@ class TestTranslation(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("限流", str(ctx.exception))
                     self.assertEqual(calls, 3)
                 finally:
+                    await svc.close()
                     db.close()
 
     async def test_deeplx_retries_on_http_504_and_json_504(self) -> None:
@@ -540,6 +543,7 @@ class TestTranslation(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("504", str(ctx.exception))
                     self.assertEqual(calls, 3)
                 finally:
+                    await svc.close()
                     db.close()
 
     async def test_deeplx_line_mismatch_falls_back_cleanly(self) -> None:
@@ -580,6 +584,7 @@ class TestTranslation(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(res, ["OK:a", "OK:b", "OK:c"])
                     self.assertGreater(len(received), 1)
                 finally:
+                    await svc.close()
                     db.close()
 
     async def test_translate_page_deduplicates_concurrent_same_page_and_serializes_mt(self) -> None:
@@ -642,6 +647,7 @@ class TestTranslation(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(r3["blocks"][0]["trans"].startswith("T:line"))
                         self.assertTrue(r4["blocks"][0]["trans"].startswith("T:line"))
                 finally:
+                    await svc.close()
                     db.close()
 
 

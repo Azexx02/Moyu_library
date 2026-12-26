@@ -108,6 +108,7 @@ class ShelfService:
             db.state_dir / "thumb_cache" if hasattr(db, "state_dir") else None
         )
         self._priv_items_cache: dict[str, set[str]] = {}
+        self._disk_thumb_writes = 0
 
     def _disk_thumb_path(self, key: str, page: int) -> Path | None:
         if page != 0 or self._disk_thumb_dir is None:
@@ -136,14 +137,17 @@ class ShelfService:
             tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
             tmp.write_bytes(data)
             os.replace(tmp, p)
-            files = [
-                f for f in self._disk_thumb_dir.iterdir()
-                if f.is_file() and not f.name.startswith(".")
-            ]
-            if len(files) > DISK_THUMB_MAX_FILES:
-                files.sort(key=lambda f: f.stat().st_mtime)
-                for old_f in files[:200]:
-                    old_f.unlink(missing_ok=True)
+            self._disk_thumb_writes += 1
+            if self._disk_thumb_writes >= 100:
+                self._disk_thumb_writes = 0
+                files = [
+                    f for f in self._disk_thumb_dir.iterdir()
+                    if f.is_file() and not f.name.startswith(".")
+                ]
+                if len(files) > DISK_THUMB_MAX_FILES:
+                    files.sort(key=lambda f: f.stat().st_mtime)
+                    for old_f in files[:200]:
+                        old_f.unlink(missing_ok=True)
         except OSError:
             pass
 

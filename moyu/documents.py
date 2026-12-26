@@ -268,9 +268,10 @@ def read_epub_asset(raw: bytes, asset_path: str) -> tuple[bytes, str]:
     if not norm:
         raise ValueError("无效的资源路径。")
     with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
-        if norm not in zf.namelist():
-            raise FileNotFoundError("资源不存在。")
-        info = zf.getinfo(norm)
+        try:
+            info = zf.getinfo(norm)
+        except KeyError as exc:
+            raise FileNotFoundError("资源不存在。") from exc
         if info.file_size > MAX_EPUB_ASSET_BYTES:
             raise ValueError("图片超过大小上限。")
         with zf.open(info, "r") as fh:
@@ -404,6 +405,27 @@ def render_pdf_page(raw: bytes, page_index: int, render_lock: threading.Lock) ->
         return page.get_pixmap(matrix=pdf.Matrix(scale, scale)).tobytes("png")
 
 
+def render_pdf_page_fast(
+    raw: bytes, page_index: int, render_lock: threading.Lock
+) -> tuple[bytes, str]:
+    """Render a PDF page directly to WebP (skipping intermediate PNG encode/decode)."""
+    with render_lock, pdf.open(stream=raw, filetype="pdf") as doc:
+        if not 0 <= page_index < len(doc):
+            raise IndexError("页码超出范围。")
+        page = doc[page_index]
+        scale = 1800 / max(page.rect.width, page.rect.height)
+        pix = page.get_pixmap(matrix=pdf.Matrix(scale, scale), alpha=False)
+    if _PDF_HAS_WEBP:
+        try:
+            im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            buf = io.BytesIO()
+            im.save(buf, "WEBP", quality=85, method=1)
+            return buf.getvalue(), "image/webp"
+        except Exception:
+            pass
+    return pix.tobytes("png"), "image/png"
+
+
 def get_pdf_annotations(
     raw: bytes, page_index: int, render_lock: threading.Lock
 ) -> list[str]:
@@ -455,6 +477,10 @@ class DocumentService:
         self.render_lock = threading.Lock()
         self._pdf_page_cache: OrderedDict[tuple[int, str, int], tuple[bytes, str]] = OrderedDict()
 
+    def evict_lib_cache(self, lib_id: int) -> None:
+        for ck in [k for k in self._pdf_page_cache if k[0] == lib_id]:
+            self._pdf_page_cache.pop(ck, None)
+
     def _is_blocked_private(self, request: web.Request, key: str) -> bool:
         if request["a"].get("private_mode"):
             return False
@@ -477,7 +503,23 @@ class DocumentService:
             data, content_type = await asyncio.to_thread(
                 read_epub_asset, preview_raw, asset_path
             )
-            return web.Response(body=data, content_type=content_type)
+            if request["a"].get("private_mode"):
+                return web.Response(
+                    body=data,
+                    content_type=content_type,
+                    headers={"Cache-Control": "no-store"},
+                )
+            etag = f'W/"e-{key}-{hashlib.sha256(asset_path.encode()).hexdigest()[:12]}-{len(data)}"'
+            if request.headers.get("If-None-Match") == etag:
+                return web.Response(
+                    status=304,
+                    headers={"ETag": etag, "Cache-Control": "private, max-age=3600"},
+                )
+            return web.Response(
+                body=data,
+                content_type=content_type,
+                headers={"ETag": etag, "Cache-Control": "private, max-age=3600"},
+            )
         except (FileNotFoundError, ValueError):
             return fail("图片读取失败。", 404)
 
@@ -635,21 +677,9 @@ class DocumentService:
                     self._pdf_page_cache.move_to_end(ck)
                     body, mime = cached
                 else:
-                    def _render_and_opt() -> tuple[bytes, str]:
-                        png = render_pdf_page(preview_raw, page_index, self.render_lock)
-                        if _PDF_HAS_WEBP:
-                            try:
-                                with Image.open(io.BytesIO(png)) as im:
-                                    buf = io.BytesIO()
-                                    im.convert("RGB").save(buf, "WEBP", quality=85, method=2)
-                                    out = buf.getvalue()
-                                    if len(out) < len(png):
-                                        return out, "image/webp"
-                            except Exception:
-                                pass
-                        return png, "image/png"
-
-                    body, mime = await asyncio.to_thread(_render_and_opt)
+                    body, mime = await asyncio.to_thread(
+                        render_pdf_page_fast, preview_raw, page_index, self.render_lock
+                    )
                     self._pdf_page_cache[ck] = (body, mime)
                     self._pdf_page_cache.move_to_end(ck)
                     while len(self._pdf_page_cache) > _PDF_PAGE_CACHE_MAX:

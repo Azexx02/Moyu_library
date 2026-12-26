@@ -38,6 +38,7 @@ except ImportError:  # pragma: no cover - allows unit tests without smbprotocol
 _INVALID_SEGMENT_RE = re.compile(r'[:*?"<>|\x00-\x1f]')
 _DAV_NS = {"d": "DAV:"}
 _ARCHIVE_CACHE_SIZE = 4
+_ARCHIVE_CACHE_MAX_BYTES = 128 * 1024 * 1024
 _LOCAL_ZIP_POOL_SIZE = 6
 
 
@@ -378,13 +379,8 @@ class StorageBackend:
         raise NotImplementedError
 
     @contextlib.contextmanager
-    def open_archive(self, path: str, max_bytes: int) -> Iterator[zipfile.ZipFile]:
-        raise NotImplementedError
-
-    @contextlib.contextmanager
     def open_archive_handle(self, path: str, max_bytes: int) -> Iterator[ArchiveHandle]:
-        with self.open_archive(path, max_bytes) as zf:
-            yield ArchiveHandle(zip_obj=zf)
+        raise NotImplementedError
 
     def commit_bytes(self, path: str, old: bytes, data: bytes, max_bytes: int) -> str:
         raise NotImplementedError
@@ -417,20 +413,13 @@ class StorageBackend:
         pass
 
 
-class SMBBackend(StorageBackend):
-    """SMB2/3 share backend backed by smbprotocol/smbclient."""
+class _RemoteArchiveCacheMixin:
+    """Shared byte-bounded ZIP cache and refcounted spool cache for remote backends."""
 
-    protocol = "smb"
-
-    def __init__(self, path: str, user: str, password: str) -> None:
-        self.root_path = path
-        self.opts: dict[str, Any] = {
-            "username": user,
-            "password": password,
-            "connection_cache": {},
-            "connection_timeout": 8,
-        }
+    def _init_remote_archive_cache(self, spool_prefix: str) -> None:
+        self._spool_prefix = spool_prefix
         self._archive_cache: OrderedDict[str, bytes] = OrderedDict()
+        self._archive_cache_bytes = 0
         self._spool_cache: OrderedDict[str, Path] = OrderedDict()
         self._cache_lock = threading.Lock()
         self._spool_refs: dict[Path, int] = {}
@@ -444,6 +433,126 @@ class SMBBackend(StorageBackend):
                 lk = threading.Lock()
                 self._inflight_archive_locks[path] = lk
             return lk
+
+    @contextlib.contextmanager
+    def open_archive_handle(self, path: str, max_bytes: int) -> Iterator[ArchiveHandle]:
+        if path.lower().endswith(ZIP_EXTS):
+            with self._cache_lock:
+                data = self._archive_cache.get(path)
+                if data is not None:
+                    self._archive_cache.move_to_end(path)
+            if data is None:
+                with self._get_archive_lock(path):
+                    with self._cache_lock:
+                        data = self._archive_cache.get(path)
+                        if data is not None:
+                            self._archive_cache.move_to_end(path)
+                    if data is None:
+                        data = self.read_bytes(path, max_bytes)  # type: ignore[attr-defined]
+                        if len(data) <= _ARCHIVE_CACHE_MAX_BYTES:
+                            with self._cache_lock:
+                                prev = self._archive_cache.pop(path, None)
+                                if prev is not None:
+                                    self._archive_cache_bytes = max(
+                                        0, self._archive_cache_bytes - len(prev)
+                                    )
+                                self._archive_cache[path] = data
+                                self._archive_cache.move_to_end(path)
+                                self._archive_cache_bytes += len(data)
+                                while (
+                                    len(self._archive_cache) > _ARCHIVE_CACHE_SIZE
+                                    or self._archive_cache_bytes > _ARCHIVE_CACHE_MAX_BYTES
+                                ) and self._archive_cache:
+                                    _, evicted = self._archive_cache.popitem(last=False)
+                                    self._archive_cache_bytes = max(
+                                        0, self._archive_cache_bytes - len(evicted)
+                                    )
+            handle = open_bytes_zip(data)
+            try:
+                yield handle
+            finally:
+                handle.close()
+            return
+
+        with self._cache_lock:
+            spooled = self._spool_cache.get(path)
+            if spooled is not None and spooled.exists():
+                self._spool_cache.move_to_end(path)
+                self._spool_refs[spooled] = self._spool_refs.get(spooled, 0) + 1
+            else:
+                spooled = None
+        if spooled is None:
+            with self._get_archive_lock(path):
+                with self._cache_lock:
+                    spooled = self._spool_cache.get(path)
+                    if spooled is not None and spooled.exists():
+                        self._spool_cache.move_to_end(path)
+                        self._spool_refs[spooled] = self._spool_refs.get(spooled, 0) + 1
+                    else:
+                        spooled = None
+                if spooled is None:
+                    data = self.read_bytes(path, max_bytes)  # type: ignore[attr-defined]
+                    ext = os.path.splitext(path.replace("\\", "/"))[1].lower() or ".bin"
+                    fd, tmp_name = tempfile.mkstemp(prefix=self._spool_prefix, suffix=ext)
+                    os.close(fd)
+                    spooled = Path(tmp_name)
+                    spooled.write_bytes(data)
+                    with self._cache_lock:
+                        self._spool_cache[path] = spooled
+                        self._spool_cache.move_to_end(path)
+                        self._spool_refs[spooled] = self._spool_refs.get(spooled, 0) + 1
+                        if len(self._spool_cache) > 2:
+                            _, old_path = self._spool_cache.popitem(last=False)
+                            if self._spool_refs.get(old_path, 0) > 0:
+                                self._pending_unlink.add(old_path)
+                            else:
+                                old_path.unlink(missing_ok=True)
+        handle = open_path_archive(spooled)
+        try:
+            yield handle
+        finally:
+            handle.close()
+            with self._cache_lock:
+                left = max(0, self._spool_refs.get(spooled, 1) - 1)
+                if left == 0:
+                    self._spool_refs.pop(spooled, None)
+                    if spooled in self._pending_unlink:
+                        self._pending_unlink.discard(spooled)
+                        spooled.unlink(missing_ok=True)
+                else:
+                    self._spool_refs[spooled] = left
+
+    def _close_remote_archive_cache(self) -> None:
+        with self._cache_lock:
+            self._archive_cache.clear()
+            self._archive_cache_bytes = 0
+            self._inflight_archive_locks.clear()
+            for spooled in list(self._spool_cache.values()):
+                if self._spool_refs.get(spooled, 0) > 0:
+                    self._pending_unlink.add(spooled)
+                else:
+                    spooled.unlink(missing_ok=True)
+            self._spool_cache.clear()
+            for pending in list(self._pending_unlink):
+                if self._spool_refs.get(pending, 0) == 0:
+                    pending.unlink(missing_ok=True)
+                    self._pending_unlink.discard(pending)
+
+
+class SMBBackend(_RemoteArchiveCacheMixin, StorageBackend):
+    """SMB2/3 share backend backed by smbprotocol/smbclient."""
+
+    protocol = "smb"
+
+    def __init__(self, path: str, user: str, password: str) -> None:
+        self.root_path = path
+        self.opts: dict[str, Any] = {
+            "username": user,
+            "password": password,
+            "connection_cache": {},
+            "connection_timeout": 8,
+        }
+        self._init_remote_archive_cache("moyu-arc-")
 
     def join(self, parent: str, child: str) -> str:
         return ntpath.join(parent, _validate_child_segment(child))
@@ -494,22 +603,6 @@ class SMBBackend(StorageBackend):
             raise ValueError(f"文件超过 {max_bytes // (1024 * 1024)} MiB。")
         return data
 
-    @contextlib.contextmanager
-    def open_archive(self, path: str, max_bytes: int) -> Iterator[zipfile.ZipFile]:
-        with self._cache_lock:
-            data = self._archive_cache.get(path)
-            if data is not None:
-                self._archive_cache.move_to_end(path)
-        if data is None:
-            data = self.read_bytes(path, max_bytes)
-            with self._cache_lock:
-                self._archive_cache[path] = data
-                self._archive_cache.move_to_end(path)
-                if len(self._archive_cache) > _ARCHIVE_CACHE_SIZE:
-                    self._archive_cache.popitem(last=False)
-        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
-            yield zf
-
     def commit_bytes(self, path: str, old: bytes, data: bytes, max_bytes: int) -> str:
         client = require_smbclient()
         if len(data) > max_bytes:
@@ -544,81 +637,6 @@ class SMBBackend(StorageBackend):
                     pass
         return ntpath.basename(backup)
 
-    @contextlib.contextmanager
-    def open_archive_handle(self, path: str, max_bytes: int) -> Iterator[ArchiveHandle]:
-        if path.lower().endswith(ZIP_EXTS):
-            with self._cache_lock:
-                data = self._archive_cache.get(path)
-                if data is not None:
-                    self._archive_cache.move_to_end(path)
-            if data is None:
-                with self._get_archive_lock(path):
-                    with self._cache_lock:
-                        data = self._archive_cache.get(path)
-                        if data is not None:
-                            self._archive_cache.move_to_end(path)
-                    if data is None:
-                        data = self.read_bytes(path, max_bytes)
-                        with self._cache_lock:
-                            self._archive_cache[path] = data
-                            self._archive_cache.move_to_end(path)
-                            if len(self._archive_cache) > _ARCHIVE_CACHE_SIZE:
-                                self._archive_cache.popitem(last=False)
-            handle = open_bytes_zip(data)
-            try:
-                yield handle
-            finally:
-                handle.close()
-            return
-
-        with self._cache_lock:
-            spooled = self._spool_cache.get(path)
-            if spooled is not None and spooled.exists():
-                self._spool_cache.move_to_end(path)
-                self._spool_refs[spooled] = self._spool_refs.get(spooled, 0) + 1
-            else:
-                spooled = None
-        if spooled is None:
-            with self._get_archive_lock(path):
-                with self._cache_lock:
-                    spooled = self._spool_cache.get(path)
-                    if spooled is not None and spooled.exists():
-                        self._spool_cache.move_to_end(path)
-                        self._spool_refs[spooled] = self._spool_refs.get(spooled, 0) + 1
-                    else:
-                        spooled = None
-                if spooled is None:
-                    data = self.read_bytes(path, max_bytes)
-                    suffix = ntpath.splitext(path)[1].lower() or ".bin"
-                    fd, tmp_name = tempfile.mkstemp(prefix="moyu-arc-", suffix=suffix)
-                    os.close(fd)
-                    spooled = Path(tmp_name)
-                    spooled.write_bytes(data)
-                    with self._cache_lock:
-                        self._spool_cache[path] = spooled
-                        self._spool_cache.move_to_end(path)
-                        self._spool_refs[spooled] = self._spool_refs.get(spooled, 0) + 1
-                        if len(self._spool_cache) > 2:
-                            _, old_path = self._spool_cache.popitem(last=False)
-                            if self._spool_refs.get(old_path, 0) > 0:
-                                self._pending_unlink.add(old_path)
-                            else:
-                                old_path.unlink(missing_ok=True)
-        handle = open_path_archive(spooled)
-        try:
-            yield handle
-        finally:
-            handle.close()
-            with self._cache_lock:
-                left = max(0, self._spool_refs.get(spooled, 1) - 1)
-                if left == 0:
-                    self._spool_refs.pop(spooled, None)
-                    if spooled in self._pending_unlink:
-                        self._pending_unlink.discard(spooled)
-                        spooled.unlink(missing_ok=True)
-                else:
-                    self._spool_refs[spooled] = left
-
     def write_new_file(self, path: str, data: bytes, max_bytes: int) -> None:
         if len(data) > max_bytes:
             raise ValueError(f"上传文件超过 {max_bytes // (1024 * 1024)} MiB。")
@@ -631,19 +649,7 @@ class SMBBackend(StorageBackend):
         client.remove(path, **self.opts)
 
     def close(self) -> None:
-        with self._cache_lock:
-            self._archive_cache.clear()
-            self._inflight_archive_locks.clear()
-            for spooled in list(self._spool_cache.values()):
-                if self._spool_refs.get(spooled, 0) > 0:
-                    self._pending_unlink.add(spooled)
-                else:
-                    spooled.unlink(missing_ok=True)
-            self._spool_cache.clear()
-            for pending in list(self._pending_unlink):
-                if self._spool_refs.get(pending, 0) == 0:
-                    pending.unlink(missing_ok=True)
-                    self._pending_unlink.discard(pending)
+        self._close_remote_archive_cache()
         cache = self.opts.get("connection_cache")
         if cache is not None and smbclient is not None:
             try:
@@ -721,6 +727,12 @@ class LocalBackend(StorageBackend):
                 )
         return entries
 
+    def local_file_path(self, path: str) -> Path:
+        target = self._resolve(path)
+        if not target.is_file():
+            raise FileNotFoundError("文件不存在。")
+        return target
+
     def read_bytes(self, path: str, max_bytes: int) -> bytes:
         target = self._resolve(path)
         with target.open("rb") as fh:
@@ -728,14 +740,6 @@ class LocalBackend(StorageBackend):
         if len(data) > max_bytes:
             raise ValueError(f"文件超过 {max_bytes // (1024 * 1024)} MiB。")
         return data
-
-    @contextlib.contextmanager
-    def open_archive(self, path: str, max_bytes: int) -> Iterator[zipfile.ZipFile]:
-        target = self._resolve(path)
-        if target.stat().st_size > max_bytes:
-            raise ValueError(f"压缩包超过 {max_bytes // (1024 * 1024)} MiB。")
-        with zipfile.ZipFile(target, "r") as zf:
-            yield zf
 
     @contextlib.contextmanager
     def open_archive_handle(self, path: str, max_bytes: int) -> Iterator[ArchiveHandle]:
@@ -839,7 +843,7 @@ class LocalBackend(StorageBackend):
         target.unlink()
 
 
-class WebDAVBackend(StorageBackend):
+class WebDAVBackend(_RemoteArchiveCacheMixin, StorageBackend):
     """WebDAV backend using stdlib HTTP client and lxml XML parsing."""
 
     protocol = "webdav"
@@ -860,23 +864,10 @@ class WebDAVBackend(StorageBackend):
         if user or password:
             token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
             self._headers["Authorization"] = f"Basic {token}"
-        self._archive_cache: OrderedDict[str, bytes] = OrderedDict()
-        self._spool_cache: OrderedDict[str, Path] = OrderedDict()
-        self._cache_lock = threading.Lock()
-        self._spool_refs: dict[Path, int] = {}
-        self._pending_unlink: set[Path] = set()
-        self._inflight_archive_locks: dict[str, threading.Lock] = {}
+        self._init_remote_archive_cache("moyu-dav-")
         self._tls = threading.local()
         self._conns_lock = threading.Lock()
         self._all_conns: set[http.client.HTTPConnection] = set()
-
-    def _get_archive_lock(self, path: str) -> threading.Lock:
-        with self._cache_lock:
-            lk = self._inflight_archive_locks.get(path)
-            if lk is None:
-                lk = threading.Lock()
-                self._inflight_archive_locks[path] = lk
-            return lk
 
     def _encode_url_path(self, path: str) -> str:
         parts = urllib.parse.urlsplit(path)
@@ -1076,22 +1067,6 @@ class WebDAVBackend(StorageBackend):
             raise OSError(f"WebDAV GET failed with HTTP {status}")
         return data
 
-    @contextlib.contextmanager
-    def open_archive(self, path: str, max_bytes: int) -> Iterator[zipfile.ZipFile]:
-        with self._cache_lock:
-            data = self._archive_cache.get(path)
-            if data is not None:
-                self._archive_cache.move_to_end(path)
-        if data is None:
-            data = self.read_bytes(path, max_bytes)
-            with self._cache_lock:
-                self._archive_cache[path] = data
-                self._archive_cache.move_to_end(path)
-                if len(self._archive_cache) > _ARCHIVE_CACHE_SIZE:
-                    self._archive_cache.popitem(last=False)
-        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
-            yield zf
-
     def commit_bytes(self, path: str, old: bytes, data: bytes, max_bytes: int) -> str:
         if len(data) > max_bytes:
             raise ValueError("编辑结果超出容量限制。")
@@ -1146,81 +1121,6 @@ class WebDAVBackend(StorageBackend):
                     pass
         return f".{name}.{suffix}.bak"
 
-    @contextlib.contextmanager
-    def open_archive_handle(self, path: str, max_bytes: int) -> Iterator[ArchiveHandle]:
-        if path.lower().endswith(ZIP_EXTS):
-            with self._cache_lock:
-                data = self._archive_cache.get(path)
-                if data is not None:
-                    self._archive_cache.move_to_end(path)
-            if data is None:
-                with self._get_archive_lock(path):
-                    with self._cache_lock:
-                        data = self._archive_cache.get(path)
-                        if data is not None:
-                            self._archive_cache.move_to_end(path)
-                    if data is None:
-                        data = self.read_bytes(path, max_bytes)
-                        with self._cache_lock:
-                            self._archive_cache[path] = data
-                            self._archive_cache.move_to_end(path)
-                            if len(self._archive_cache) > _ARCHIVE_CACHE_SIZE:
-                                self._archive_cache.popitem(last=False)
-            handle = open_bytes_zip(data)
-            try:
-                yield handle
-            finally:
-                handle.close()
-            return
-
-        with self._cache_lock:
-            spooled = self._spool_cache.get(path)
-            if spooled is not None and spooled.exists():
-                self._spool_cache.move_to_end(path)
-                self._spool_refs[spooled] = self._spool_refs.get(spooled, 0) + 1
-            else:
-                spooled = None
-        if spooled is None:
-            with self._get_archive_lock(path):
-                with self._cache_lock:
-                    spooled = self._spool_cache.get(path)
-                    if spooled is not None and spooled.exists():
-                        self._spool_cache.move_to_end(path)
-                        self._spool_refs[spooled] = self._spool_refs.get(spooled, 0) + 1
-                    else:
-                        spooled = None
-                if spooled is None:
-                    data = self.read_bytes(path, max_bytes)
-                    suffix = posixpath.splitext(path)[1].lower() or ".bin"
-                    fd, tmp_name = tempfile.mkstemp(prefix="moyu-dav-", suffix=suffix)
-                    os.close(fd)
-                    spooled = Path(tmp_name)
-                    spooled.write_bytes(data)
-                    with self._cache_lock:
-                        self._spool_cache[path] = spooled
-                        self._spool_cache.move_to_end(path)
-                        self._spool_refs[spooled] = self._spool_refs.get(spooled, 0) + 1
-                        if len(self._spool_cache) > 2:
-                            _, old_path = self._spool_cache.popitem(last=False)
-                            if self._spool_refs.get(old_path, 0) > 0:
-                                self._pending_unlink.add(old_path)
-                            else:
-                                old_path.unlink(missing_ok=True)
-        handle = open_path_archive(spooled)
-        try:
-            yield handle
-        finally:
-            handle.close()
-            with self._cache_lock:
-                left = max(0, self._spool_refs.get(spooled, 1) - 1)
-                if left == 0:
-                    self._spool_refs.pop(spooled, None)
-                    if spooled in self._pending_unlink:
-                        self._pending_unlink.discard(spooled)
-                        spooled.unlink(missing_ok=True)
-                else:
-                    self._spool_refs[spooled] = left
-
     def write_new_file(self, path: str, data: bytes, max_bytes: int) -> None:
         if len(data) > max_bytes:
             raise ValueError(f"上传文件超过 {max_bytes // (1024 * 1024)} MiB。")
@@ -1250,19 +1150,7 @@ class WebDAVBackend(StorageBackend):
                 conn.close()
             except Exception:
                 pass
-        with self._cache_lock:
-            self._archive_cache.clear()
-            self._inflight_archive_locks.clear()
-            for spooled in list(self._spool_cache.values()):
-                if self._spool_refs.get(spooled, 0) > 0:
-                    self._pending_unlink.add(spooled)
-                else:
-                    spooled.unlink(missing_ok=True)
-            self._spool_cache.clear()
-            for pending in list(self._pending_unlink):
-                if self._spool_refs.get(pending, 0) == 0:
-                    pending.unlink(missing_ok=True)
-                    self._pending_unlink.discard(pending)
+        self._close_remote_archive_cache()
         self._headers.clear()
 
 

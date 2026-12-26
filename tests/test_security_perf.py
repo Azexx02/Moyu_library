@@ -471,6 +471,64 @@ class TestSecurityAndPerf(unittest.IsolatedAsyncioTestCase):
             finally:
                 db.close()
 
+    async def test_refactor_byte_cap_pdf_fast_streaming_and_http_pool(self) -> None:
+        import pymupdf
+        import threading
+        from moyu import storage as storage_mod
+        from moyu.documents import render_pdf_page_fast
+        from moyu.translate import TranslationService
+        from moyu.db import Database
+
+        # 1. Remote archive cache byte cap evicts older ZIP and skips oversized ZIP
+        buf1 = io.BytesIO()
+        with zipfile.ZipFile(buf1, "w") as zf:
+            zf.writestr("1.txt", b"a" * 500)
+        z_small = buf1.getvalue()
+        buf2 = io.BytesIO()
+        with zipfile.ZipFile(buf2, "w") as zf:
+            zf.writestr("1.txt", b"b" * 1200)
+        z_big = buf2.getvalue()
+
+        backend = storage_mod.WebDAVBackend("http://127.0.0.1:18080/dav/", "", "")
+        try:
+            with (
+                mock.patch.object(storage_mod, "_ARCHIVE_CACHE_MAX_BYTES", len(z_small) + 100),
+                mock.patch.object(backend, "read_bytes", side_effect=[z_small, z_big]),
+            ):
+                with backend.open_archive_handle("http://127.0.0.1:18080/dav/s.cbz", 10_000_000) as h:
+                    self.assertEqual(h.list_files(), ["1.txt"])
+                self.assertEqual(len(backend._archive_cache), 1)
+                with backend.open_archive_handle("http://127.0.0.1:18080/dav/b.cbz", 10_000_000) as h:
+                    self.assertEqual(h.list_files(), ["1.txt"])
+                # Oversized archive is not cached
+                self.assertNotIn("http://127.0.0.1:18080/dav/b.cbz", backend._archive_cache)
+        finally:
+            backend.close()
+
+        # 2. render_pdf_page_fast returns valid WebP (or PNG) directly
+        doc = pymupdf.open()
+        pg = doc.new_page(width=400, height=600)
+        pg.insert_text((50, 100), "Moyu Fast PDF")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+        out_bytes, out_mime = render_pdf_page_fast(pdf_bytes, 0, threading.Lock())
+        self.assertIn(out_mime, ("image/webp", "image/png"))
+        self.assertGreater(len(out_bytes), 50)
+
+        # 3. Reusable HTTP session lifecycle on TranslationService
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp))
+            try:
+                svc = TranslationService(db, Config())
+                s1 = await svc._get_http_session()
+                s2 = await svc._get_http_session()
+                self.assertIs(s1, s2)
+                await svc.close()
+                self.assertTrue(s1.closed)
+                await svc.close()  # idempotent
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

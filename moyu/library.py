@@ -548,14 +548,6 @@ class Library:
     def is_key_shared(self, _key: str) -> bool:
         return bool(self.is_shared)
 
-    def read(self, folder: str, file: str) -> web.Response:
-        """Read a single image file from a folder path (legacy helper)."""
-        data = self.backend.read_bytes(
-            self.backend.join(folder, file), self.max_image_bytes
-        )
-        mime = detect_image_mime(data)
-        return web.Response(body=data, content_type=f"image/{mime}")
-
 
 class CompositeLibrary:
     """Virtual aggregated library merging multiple Library sources into one view."""

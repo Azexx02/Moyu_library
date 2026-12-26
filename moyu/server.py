@@ -31,6 +31,7 @@ from moyu.libraries import LibrarySourceService, effective_user_local_roots
 from moyu.library import DOC_EXTS, CompositeLibrary, Library, configure_smb, detect_image_mime
 from moyu.shelves import ShelfService
 from moyu.storage import (
+    LocalBackend,
     create_backend,
     create_local_subdir,
     detect_protocol,
@@ -288,12 +289,13 @@ def create_app(config: Config | None = None) -> web.Application:
     page_cache_bytes = 0
     _inflight_images: dict[tuple[int, str, int, bool], asyncio.Future[tuple[bytes, str]]] = {}
 
-    def _evict_lib_page_cache(lib_id: int) -> None:
+    def _evict_lib_caches(lib_id: int) -> None:
         nonlocal page_cache_bytes
         for ck in [k for k in page_cache if k[0] == lib_id]:
             entry = page_cache.pop(ck, None)
             if entry is not None:
                 page_cache_bytes = max(0, page_cache_bytes - len(entry[0]))
+        documents.evict_lib_cache(lib_id)
 
     @web.middleware
     async def guard(request: web.Request, handler):
@@ -481,7 +483,7 @@ def create_app(config: Config | None = None) -> web.Application:
                     return fail("请重新登录。", 401)
                 prev_lib = session.pop("lib", None)
                 if prev_lib:
-                    _evict_lib_page_cache(id(prev_lib))
+                    _evict_lib_caches(id(prev_lib))
                     asyncio.create_task(asyncio.to_thread(prev_lib.disconnect))
                 session["lib"] = comp_lib
                 session["lib_private"] = only_private
@@ -565,7 +567,7 @@ def create_app(config: Config | None = None) -> web.Application:
                         return fail("请重新登录。", 401)
                     prev_lib = session.pop("lib", None)
                     if prev_lib:
-                        _evict_lib_page_cache(id(prev_lib))
+                        _evict_lib_caches(id(prev_lib))
                         asyncio.create_task(asyncio.to_thread(prev_lib.disconnect))
                     session["lib"] = comp_lib
                     session["lib_private"] = is_private_conn
@@ -662,7 +664,7 @@ def create_app(config: Config | None = None) -> web.Application:
 
         prev_lib = session.pop("lib", None)
         if prev_lib:
-            _evict_lib_page_cache(id(prev_lib))
+            _evict_lib_caches(id(prev_lib))
             asyncio.create_task(asyncio.to_thread(prev_lib.disconnect))
         session["lib"] = lib
         session["lib_private"] = is_private_conn
@@ -714,7 +716,7 @@ def create_app(config: Config | None = None) -> web.Application:
         session["lib_shared"] = False
         session["library_id"] = None
         if lib:
-            _evict_lib_page_cache(id(lib))
+            _evict_lib_caches(id(lib))
             asyncio.create_task(asyncio.to_thread(lib.disconnect))
         return accounts.user_info_response(session)
 
@@ -812,7 +814,7 @@ def create_app(config: Config | None = None) -> web.Application:
     async def handle_refresh(request: web.Request) -> web.Response:
         lib = request["lib"]
         if not lib.busy:
-            _evict_lib_page_cache(id(lib))
+            _evict_lib_caches(id(lib))
             if isinstance(lib, CompositeLibrary):
                 lib.busy = True
                 if hasattr(lib, "thumbs"):
@@ -944,14 +946,22 @@ def create_app(config: Config | None = None) -> web.Application:
                 return fail("不支持的下载类型。", 400)
 
             backend = lib.backend_for(key)
-            data = await asyncio.to_thread(backend.read_bytes, target, max_bytes)
             filename = urllib.parse.quote(backend.basename(target))
+            dl_headers = {
+                "Content-Disposition": f"attachment; filename*=UTF-8''{filename}",
+                "Cache-Control": "no-store",
+            }
+            if isinstance(backend, LocalBackend):
+                local_path = await asyncio.to_thread(backend.local_file_path, target)
+                st_size = local_path.stat().st_size
+                if st_size > max_bytes:
+                    return fail(f"文件超过 {max_bytes // (1024 * 1024)} MiB。", 413)
+                return web.FileResponse(local_path, headers=dl_headers)
+            data = await asyncio.to_thread(backend.read_bytes, target, max_bytes)
             return web.Response(
                 body=data,
                 content_type="application/octet-stream",
-                headers={
-                    "Content-Disposition": f"attachment; filename*=UTF-8''{filename}"
-                },
+                headers=dl_headers,
             )
         except Exception:
             return fail("文件下载失败。", 404)
@@ -1085,9 +1095,13 @@ def create_app(config: Config | None = None) -> web.Application:
                 mono = time.monotonic()
                 for token, session in list(accounts.logins.items()):
                     if session["until"] < now:
+                        if session.get("lib"):
+                            _evict_lib_caches(id(session["lib"]))
                         accounts.revoke_session(token)
                     elif session.get("lib") and mono - session["lib"].last > cfg.idle_timeout_sec:
-                        await asyncio.to_thread(session.pop("lib").disconnect)
+                        idle_lib = session.pop("lib")
+                        _evict_lib_caches(id(idle_lib))
+                        await asyncio.to_thread(idle_lib.disconnect)
                 accounts.prune_rate_limits(now)
                 stale_ips = [
                     ip for ip, stamps in attempts.items() if not any(mono - t < 60 for t in stamps)
@@ -1107,7 +1121,10 @@ def create_app(config: Config | None = None) -> web.Application:
             for token in list(accounts.logins):
                 session = accounts.logins.pop(token, None)
                 if session and session.get("lib"):
-                    await asyncio.to_thread(session["lib"].disconnect)
+                    lib_obj = session["lib"]
+                    _evict_lib_caches(id(lib_obj))
+                    await asyncio.to_thread(lib_obj.disconnect)
+            await translator.close()
             db.close()
 
     max_req = max(12 * 1024 * 1024, cfg.max_upload_bytes + 2 * 1024 * 1024)

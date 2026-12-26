@@ -1062,6 +1062,18 @@ class TranslationService:
         self._mt_lock = asyncio.Lock()
         self._mt_last_ts = 0.0
         self._inflight_pages: dict[tuple[str, int, str, str], asyncio.Task[dict[str, Any]]] = {}
+        self._http_session: aiohttp.ClientSession | None = None
+
+    async def _get_http_session(self) -> aiohttp.ClientSession:
+        if self._http_session is None or self._http_session.closed:
+            connector = aiohttp.TCPConnector(limit=8, ttl_dns_cache=300)
+            self._http_session = aiohttp.ClientSession(connector=connector)
+        return self._http_session
+
+    async def close(self) -> None:
+        if self._http_session is not None and not self._http_session.closed:
+            await self._http_session.close()
+        self._http_session = None
 
     def get_effective_config(self) -> TranslationConfig:
         engine = self.db.get_setting("translate_engine", self.config.translate_engine).strip().lower()
@@ -1369,173 +1381,179 @@ class TranslationService:
             return []
         provider = cfg.mt_provider
         timeout = aiohttp.ClientTimeout(total=45 if provider == "openai_text" else 20)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            if provider == "deeplx":
-                url = cfg.mt_base
-                code = map_target_lang(target_lang, "deeplx")
-                headers = {"Content-Type": "application/json"}
+        session = await self._get_http_session()
+        if provider == "deeplx":
+            url = cfg.mt_base
+            code = map_target_lang(target_lang, "deeplx")
+            headers = {"Content-Type": "application/json"}
+            if cfg.mt_key:
+                headers["Authorization"] = f"Bearer {cfg.mt_key}"
+
+            async def _call_deeplx(text: str) -> str:
+                body = {"text": text, "source_lang": "auto", "target_lang": code}
+                data = await self._paced_mt_json(
+                    session,
+                    "POST",
+                    url,
+                    "deeplx",
+                    "DeepLX",
+                    check_json_code=True,
+                    headers=headers,
+                    json=body,
+                    timeout=timeout,
+                )
+                return str(data.get("data") or "").strip() if isinstance(data, dict) else ""
+
+            out: list[str] = []
+            for chunk in _chunk_lines(texts, 1200):
+                out.extend(await self._translate_chunk_batched(chunk, _call_deeplx))
+            return out
+
+        if provider == "deepl":
+            url = cfg.mt_base or "https://api-free.deepl.com/v2/translate"
+            code = map_target_lang(target_lang, "deepl")
+            headers = {
+                "Authorization": f"DeepL-Auth-Key {cfg.mt_key}",
+                "Content-Type": "application/json",
+            }
+            body = {"text": texts, "target_lang": code}
+            data = await self._paced_mt_json(
+                session,
+                "POST",
+                url,
+                "deepl",
+                "DeepL",
+                headers=headers,
+                json=body,
+                timeout=timeout,
+            )
+            items = data.get("translations", []) if isinstance(data, dict) else []
+            return [str(item.get("text") or "").strip() for item in items]
+
+        if provider == "libretranslate":
+            url = cfg.mt_base
+            code = map_target_lang(target_lang, "libretranslate")
+
+            async def _call_libre(text: str) -> str:
+                body: dict[str, Any] = {"q": text, "source": "auto", "target": code}
                 if cfg.mt_key:
-                    headers["Authorization"] = f"Bearer {cfg.mt_key}"
-
-                async def _call_deeplx(text: str) -> str:
-                    body = {"text": text, "source_lang": "auto", "target_lang": code}
-                    data = await self._paced_mt_json(
-                        session,
-                        "POST",
-                        url,
-                        "deeplx",
-                        "DeepLX",
-                        check_json_code=True,
-                        headers=headers,
-                        json=body,
-                    )
-                    return str(data.get("data") or "").strip() if isinstance(data, dict) else ""
-
-                out: list[str] = []
-                for chunk in _chunk_lines(texts, 1200):
-                    out.extend(await self._translate_chunk_batched(chunk, _call_deeplx))
-                return out
-
-            if provider == "deepl":
-                url = cfg.mt_base or "https://api-free.deepl.com/v2/translate"
-                code = map_target_lang(target_lang, "deepl")
-                headers = {
-                    "Authorization": f"DeepL-Auth-Key {cfg.mt_key}",
-                    "Content-Type": "application/json",
-                }
-                body = {"text": texts, "target_lang": code}
+                    body["api_key"] = cfg.mt_key
                 data = await self._paced_mt_json(
                     session,
                     "POST",
                     url,
-                    "deepl",
-                    "DeepL",
-                    headers=headers,
+                    "libretranslate",
+                    "LibreTranslate",
                     json=body,
+                    timeout=timeout,
                 )
-                items = data.get("translations", []) if isinstance(data, dict) else []
-                return [str(item.get("text") or "").strip() for item in items]
+                return (
+                    str(data.get("translatedText") or "").strip()
+                    if isinstance(data, dict)
+                    else ""
+                )
 
-            if provider == "libretranslate":
-                url = cfg.mt_base
-                code = map_target_lang(target_lang, "libretranslate")
+            out = []
+            for chunk in _chunk_lines(texts, 1200):
+                out.extend(await self._translate_chunk_batched(chunk, _call_libre))
+            return out
 
-                async def _call_libre(text: str) -> str:
-                    body: dict[str, Any] = {"q": text, "source": "auto", "target": code}
-                    if cfg.mt_key:
-                        body["api_key"] = cfg.mt_key
-                    data = await self._paced_mt_json(
-                        session,
-                        "POST",
-                        url,
-                        "libretranslate",
-                        "LibreTranslate",
-                        json=body,
-                    )
-                    return (
-                        str(data.get("translatedText") or "").strip()
-                        if isinstance(data, dict)
-                        else ""
-                    )
+        if provider == "baidu":
+            url = cfg.mt_base or "https://fanyi-api.baidu.com/api/trans/vip/translate"
+            code = map_target_lang(target_lang, "baidu")
+            query = "\n".join(texts)
+            salt = str(secrets.randbelow(10_000_000) + 1)
+            sign = hashlib.md5(
+                f"{cfg.mt_app_id}{query}{salt}{cfg.mt_key}".encode("utf-8")
+            ).hexdigest()
+            params = {
+                "q": query,
+                "from": "auto",
+                "to": code,
+                "appid": cfg.mt_app_id,
+                "salt": salt,
+                "sign": sign,
+            }
+            data = await self._paced_mt_json(
+                session,
+                "POST",
+                url,
+                "baidu",
+                "百度翻译",
+                data=params,
+                timeout=timeout,
+            )
+            if isinstance(data, dict) and "error_code" in data:
+                raise RuntimeError(
+                    f"百度翻译错误 {data['error_code']}: {data.get('error_msg', '')}"
+                )
+            results = [
+                str(item.get("dst") or "").strip()
+                for item in (data.get("trans_result", []) if isinstance(data, dict) else [])
+            ]
+            return results
 
-                out = []
-                for chunk in _chunk_lines(texts, 1200):
-                    out.extend(await self._translate_chunk_batched(chunk, _call_libre))
-                return out
+        if provider == "google":
+            url = cfg.mt_base or "https://translate.googleapis.com/translate_a/single"
+            code = map_target_lang(target_lang, "google")
 
-            if provider == "baidu":
-                url = cfg.mt_base or "https://fanyi-api.baidu.com/api/trans/vip/translate"
-                code = map_target_lang(target_lang, "baidu")
-                query = "\n".join(texts)
-                salt = str(secrets.randbelow(10_000_000) + 1)
-                sign = hashlib.md5(
-                    f"{cfg.mt_app_id}{query}{salt}{cfg.mt_key}".encode("utf-8")
-                ).hexdigest()
-                params = {
-                    "q": query,
-                    "from": "auto",
-                    "to": code,
-                    "appid": cfg.mt_app_id,
-                    "salt": salt,
-                    "sign": sign,
-                }
+            async def _call_google(text: str) -> str:
+                params = {"client": "gtx", "sl": "auto", "tl": code, "dt": "t", "q": text}
                 data = await self._paced_mt_json(
                     session,
-                    "POST",
+                    "GET",
                     url,
-                    "baidu",
-                    "百度翻译",
-                    data=params,
+                    "google",
+                    "Google 机翻",
+                    content_type=None,
+                    params=params,
+                    timeout=timeout,
                 )
-                if isinstance(data, dict) and "error_code" in data:
-                    raise RuntimeError(
-                        f"百度翻译错误 {data['error_code']}: {data.get('error_msg', '')}"
-                    )
-                results = [
-                    str(item.get("dst") or "").strip()
-                    for item in (data.get("trans_result", []) if isinstance(data, dict) else [])
-                ]
-                return results
-
-            if provider == "google":
-                url = cfg.mt_base or "https://translate.googleapis.com/translate_a/single"
-                code = map_target_lang(target_lang, "google")
-
-                async def _call_google(text: str) -> str:
-                    params = {"client": "gtx", "sl": "auto", "tl": code, "dt": "t", "q": text}
-                    data = await self._paced_mt_json(
-                        session,
-                        "GET",
-                        url,
-                        "google",
-                        "Google 机翻",
-                        content_type=None,
-                        params=params,
-                    )
-                    translated = "".join(
-                        str(seg[0]) for seg in (data[0] or []) if seg and seg[0]
-                    )
-                    return translated.strip()
-
-                out = []
-                for chunk in _chunk_lines(texts, 1200):
-                    out.extend(await self._translate_chunk_batched(chunk, _call_google))
-                return out
-
-            if provider == "openai_text":
-                base = (cfg.mt_base or cfg.api_base).rstrip("/")
-                url = f"{base}/chat/completions"
-                headers = {"Content-Type": "application/json"}
-                key = cfg.mt_key or cfg.api_key
-                if key:
-                    headers["Authorization"] = f"Bearer {key}"
-                prompt = (
-                    f"Translate each item in the following JSON string array into {target_lang}. "
-                    f"Return ONLY a JSON array of translated strings with the exact same length.\n"
-                    f"{json.dumps(texts, ensure_ascii=False)}"
+                translated = "".join(
+                    str(seg[0]) for seg in (data[0] or []) if seg and seg[0]
                 )
-                body = {
-                    "model": cfg.model,
-                    "temperature": 0.1,
-                    "messages": [{"role": "user", "content": prompt}],
-                }
-                data = await self._paced_mt_json(
-                    session,
-                    "POST",
-                    url,
-                    "openai_text",
-                    "文本翻译模型",
-                    headers=headers,
-                    json=body,
-                )
-                raw_content = str(data["choices"][0]["message"]["content"]).strip()
-                fence = _FENCE_RE.search(raw_content)
-                if fence:
-                    raw_content = fence.group(1).strip()
-                parsed = json.loads(raw_content)
-                if isinstance(parsed, list) and len(parsed) == len(texts):
-                    return [str(x).strip() for x in parsed]
-                raise RuntimeError("文本翻译模型返回格式不匹配。")
+                return translated.strip()
+
+            out = []
+            for chunk in _chunk_lines(texts, 1200):
+                out.extend(await self._translate_chunk_batched(chunk, _call_google))
+            return out
+
+        if provider == "openai_text":
+            base = (cfg.mt_base or cfg.api_base).rstrip("/")
+            url = f"{base}/chat/completions"
+            headers = {"Content-Type": "application/json"}
+            key = cfg.mt_key or cfg.api_key
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
+            prompt = (
+                f"Translate each item in the following JSON string array into {target_lang}. "
+                f"Return ONLY a JSON array of translated strings with the exact same length.\n"
+                f"{json.dumps(texts, ensure_ascii=False)}"
+            )
+            body = {
+                "model": cfg.model,
+                "temperature": 0.1,
+                "messages": [{"role": "user", "content": prompt}],
+            }
+            data = await self._paced_mt_json(
+                session,
+                "POST",
+                url,
+                "openai_text",
+                "文本翻译模型",
+                headers=headers,
+                json=body,
+                timeout=timeout,
+            )
+            raw_content = str(data["choices"][0]["message"]["content"]).strip()
+            fence = _FENCE_RE.search(raw_content)
+            if fence:
+                raw_content = fence.group(1).strip()
+            parsed = json.loads(raw_content)
+            if isinstance(parsed, list) and len(parsed) == len(texts):
+                return [str(x).strip() for x in parsed]
+            raise RuntimeError("文本翻译模型返回格式不匹配。")
 
         raise ValueError("不支持的机翻提供方。")
 
@@ -1548,20 +1566,20 @@ class TranslationService:
         form.add_field("image", image_bytes, filename="page.png", content_type="image/png")
         form.add_field("config", json.dumps({"translator": {"target_lang": lang_code}}))
         timeout = aiohttp.ClientTimeout(total=120)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(url, data=form) as resp:
-                if resp.status >= 400:
-                    raise RuntimeError(
-                        f"manga-image-translator 返回错误（HTTP {resp.status}）。"
-                    )
-                ctype = (resp.headers.get("Content-Type") or "").lower()
-                raw = await resp.read()
-                if ctype.startswith("image/"):
-                    mime = ctype.split(";", 1)[0].strip()
-                    b64 = base64.b64encode(raw).decode("ascii")
-                    return {"mode": "image", "image": f"data:{mime};base64,{b64}", "blocks": []}
-                blocks = parse_translation_blocks(raw.decode("utf-8", errors="replace"))
-                return {"mode": "blocks", "blocks": blocks}
+        session = await self._get_http_session()
+        async with session.post(url, data=form, timeout=timeout) as resp:
+            if resp.status >= 400:
+                raise RuntimeError(
+                    f"manga-image-translator 返回错误（HTTP {resp.status}）。"
+                )
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            raw = await resp.read()
+            if ctype.startswith("image/"):
+                mime = ctype.split(";", 1)[0].strip()
+                b64 = base64.b64encode(raw).decode("ascii")
+                return {"mode": "image", "image": f"data:{mime};base64,{b64}", "blocks": []}
+            blocks = parse_translation_blocks(raw.decode("utf-8", errors="replace"))
+            return {"mode": "blocks", "blocks": blocks}
 
     async def _call_vision_api(
         self, cfg: TranslationConfig, image_b64: str, mime: str, target_lang: str
@@ -1588,13 +1606,13 @@ class TranslationService:
             ],
         }
         timeout = aiohttp.ClientTimeout(total=90)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(url, headers=headers, json=body) as resp:
-                if resp.status >= 400:
-                    text = (await resp.text())[:200]
-                    logger.warning("Translation API HTTP %s: %s", resp.status, text)
-                    raise RuntimeError(f"翻译接口返回错误（HTTP {resp.status}）。")
-                data = await resp.json()
+        session = await self._get_http_session()
+        async with session.post(url, headers=headers, json=body, timeout=timeout) as resp:
+            if resp.status >= 400:
+                text = (await resp.text())[:200]
+                logger.warning("Translation API HTTP %s: %s", resp.status, text)
+                raise RuntimeError(f"翻译接口返回错误（HTTP {resp.status}）。")
+            data = await resp.json()
 
         try:
             content = data["choices"][0]["message"]["content"]

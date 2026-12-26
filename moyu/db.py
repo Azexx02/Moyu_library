@@ -153,6 +153,7 @@ class Database:
 
         self.path = self.state_dir / "users.sqlite3"
         self._lock = threading.RLock()
+        self._audit_writes = 0
         self.conn = sqlite3.connect(self.path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL;")
@@ -236,38 +237,40 @@ class Database:
             return self.conn.execute(sql, params)
 
     def get_setting(self, key: str, default: str = "") -> str:
-        row = self.conn.execute(
-            "SELECT value FROM settings WHERE key = ?", (key,)
-        ).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT value FROM settings WHERE key = ?", (key,)
+            ).fetchone()
         return row[0] if row and row[0] is not None else default
 
     def set_setting(self, key: str, value: str) -> None:
-        self.conn.execute(
-            "INSERT OR REPLACE INTO settings VALUES(?, ?)", (key, value)
-        )
-        self.conn.commit()
-
-    def delete_setting(self, key: str) -> None:
-        self.conn.execute("DELETE FROM settings WHERE key = ?", (key,))
-        self.conn.commit()
+        with self._lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO settings VALUES(?, ?)", (key, value)
+            )
+            self.conn.commit()
 
     def add_audit(self, user: str, ip: str, event: str, detail: str = "") -> None:
-        self.conn.execute(
-            "INSERT INTO audit_log(stamp, user, ip, event, detail) VALUES(?, ?, ?, ?, ?)",
-            (time.time(), user[:64], ip[:64], event[:64], detail[:240]),
-        )
-        # Keep only the latest 500 entries to bound DB growth
-        self.conn.execute(
-            "DELETE FROM audit_log WHERE id NOT IN ("
-            "SELECT id FROM audit_log ORDER BY id DESC LIMIT 500)"
-        )
-        self.conn.commit()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO audit_log(stamp, user, ip, event, detail) VALUES(?, ?, ?, ?, ?)",
+                (time.time(), user[:64], ip[:64], event[:64], detail[:240]),
+            )
+            self._audit_writes += 1
+            if self._audit_writes >= 50:
+                self._audit_writes = 0
+                self.conn.execute(
+                    "DELETE FROM audit_log WHERE id NOT IN ("
+                    "SELECT id FROM audit_log ORDER BY id DESC LIMIT 500)"
+                )
+            self.conn.commit()
 
     def list_audit(self, limit: int = 50) -> list[dict[str, object]]:
-        rows = self.conn.execute(
-            "SELECT stamp, user, ip, event, detail FROM audit_log ORDER BY id DESC LIMIT ?",
-            (max(1, min(limit, 200)),),
-        )
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT stamp, user, ip, event, detail FROM audit_log ORDER BY id DESC LIMIT ?",
+                (max(1, min(limit, 200)),),
+            ).fetchall()
         return [
             {
                 "time": int(row["stamp"] * 1000),
