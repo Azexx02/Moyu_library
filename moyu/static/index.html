@@ -217,6 +217,25 @@
           </div>
         </div>
       </div>
+      <div id="detailVariants" class="detailCard variantCard">
+        <div class="heading">
+          <div>
+            <h2>多语言精译版本</h2>
+            <small id="variantHint">原文件只读保护；后台整本精译使用 LaMa 整页擦字 + 自适应横/竖排嵌字。</small>
+          </div>
+          <div class="variantHeadActions">
+            <button type="button" id="openBakeBtn">后台精译整本</button>
+          </div>
+        </div>
+        <div id="variantPills" class="variantPills"></div>
+        <div id="variantActions" class="variantActions" hidden>
+          <small id="variantStatusText"></small>
+          <button type="button" id="variantPauseBtn" hidden>暂停</button>
+          <button type="button" id="variantResumeBtn" hidden>继续</button>
+          <button type="button" id="variantExportBtn" hidden>导出 CBZ</button>
+          <button type="button" id="variantDeleteBtn" class="dangerBtn" hidden>删除版本</button>
+        </div>
+      </div>
       <div class="detailCard previewCard">
         <div class="heading">
           <h2>页面预览</h2>
@@ -271,12 +290,29 @@
     </form>
   </dialog>
 
+  <dialog id="bakeDialog">
+    <form id="bakeForm">
+      <h2>后台整本精译</h2>
+      <label>目标语言<input id="bakeLang" required maxlength="32" placeholder="例如 简体中文 / English"></label>
+      <label class="check"><input type="checkbox" id="bakeUseLama" checked>启用 LaMa 整页原位擦字（推荐，后台修复背景网点）</label>
+      <small id="bakeLamaHint" class="metaHint"></small>
+      <p class="warn" id="bakeError"></p>
+      <div class="bar">
+        <button type="button" id="cancelBake">取消</button>
+        <button type="submit" class="primary">开始后台精译</button>
+      </div>
+    </form>
+  </dialog>
+
   <section id="reader" hidden>
     <nav>
       <div class="readerNavTop">
         <button id="back">‹ 返回书库</button>
         <strong id="title"></strong>
         <span id="transStatus" hidden></span>
+        <select id="readerLangSelect" aria-label="阅读语言" hidden></select>
+        <button id="peekOrigBtn" hidden title="临时切换当前页为未翻译原图（快捷键 O）">看原页</button>
+        <button id="rebakePageBtn" hidden title="重新翻译并嵌入当前精译页">重译此页</button>
         <button id="translatePageBtn" title="仅翻译当前显示的页面">译本页</button>
         <button id="displayBtn" title="亮度、暖色、缩放、画质、译文样式与自动翻页">显示</button>
       </div>
@@ -720,58 +756,116 @@
                 <div class="cardTitleRow">
                   <div>
                     <h3>漫画内嵌翻译设置</h3>
-                    <small>推荐使用本地 OCR + 机翻 API，响应稳定且无审查风控风险。</small>
+                    <small>采用「识别层 → 翻译层」两层解耦架构：识别层提取气泡与文字，翻译层可选机翻 API 或纯文本大模型（口语化更佳）。</small>
                   </div>
                 </div>
                 <form id="translateForm">
-                  <label>翻译引擎
-                    <select id="trEngine">
-                      <option value="ocr_mt">本地 OCR + 机翻 API（推荐，无风控）</option>
-                      <option value="manga_translator">manga-image-translator 服务（原位嵌字）</option>
-                      <option value="vision_llm">视觉大模型 Vision LLM（备选）</option>
-                    </select>
-                  </label>
+                  <div class="trLayerBlock">
+                    <div class="trLayerTitle">
+                      <span class="trLayerBadge">第一层</span>
+                      <strong>识别层（气泡检测与文字识别）</strong>
+                    </div>
+                    <label>识别引擎
+                      <select id="trOcrEngine">
+                        <option value="onnx">漫画高精度 ONNX（日/中/英内置极速版 · 推荐）</option>
+                        <option value="vision_llm">视觉大模型 Vision LLM（全语种：西/法/俄/韩/泰等，看图识别+翻译）</option>
+                        <option value="manga_translator">manga-image-translator 外置服务（原位嵌字，跳过第二层）</option>
+                      </select>
+                    </label>
 
-                  <div id="trOcrMtFields">
-                    <div class="formGrid2">
-                      <label>OCR 语言包
-                        <select id="trOcrLang">
-                          <option value="jpn+jpn_vert+eng">日文（横+竖排）+ 英文</option>
-                          <option value="jpn_vert+jpn">日文（竖排优先）</option>
-                          <option value="kor+eng">韩文 + 英文</option>
-                          <option value="eng">英文</option>
-                          <option value="chi_sim+chi_tra+eng">中文（简+繁）+ 英文</option>
-                        </select>
+                    <div id="trOnnxFields">
+                      <div class="formGrid2">
+                        <label>识别语言模式
+                          <select id="trOnnxMode">
+                            <option value="auto">自动混合（日漫 CharSpot + 英/中 PP-OCRv5）</option>
+                            <option value="ja">日漫专用（CharSpot）</option>
+                            <option value="multi">英/中/多语（PP-OCRv5 mobile）</option>
+                          </select>
+                        </label>
+                        <label>日漫识别模型档位
+                          <select id="trCharspotTier">
+                            <option value="auto">自动（已下载 small 用 small，否则内置 nano）</option>
+                            <option value="nano">轻量极速 v2-nano（Docker 内置 7.8 MB）</option>
+                            <option value="small">高精度 v2-small（可选下载 41.8 MB）</option>
+                          </select>
+                        </label>
+                      </div>
+                      <label>模型下载源（Hugging Face 镜像，留空使用官方源）
+                        <input id="trHfEndpoint" type="url" placeholder="默认 https://huggingface.co（国内可填 https://hf-mirror.com）" maxlength="300">
                       </label>
-                      <label>机翻提供方
-                        <select id="trMtProvider">
+                      <div class="trMirrorBar">
+                        <button type="button" id="trHfOfficial" class="ghostBtn">官方源</button>
+                        <button type="button" id="trHfMirror" class="ghostBtn">hf-mirror 镜像</button>
+                      </div>
+                      <div id="trOnnxModelBox" class="onnxModelBox">
+                        <div id="trOnnxModelList" class="onnxModelList"></div>
+                        <div class="bar formActions">
+                          <button type="button" id="trDownloadModelsBtn">一键补全所需模型</button>
+                          <button type="button" id="trDeleteModelsBtn" class="dangerBtn" hidden>清理已下载模型</button>
+                        </div>
+                        <small id="trDownloadProgress"></small>
+                      </div>
+                    </div>
+
+                    <div id="trMangaFields" hidden>
+                      <label>manga-image-translator HTTP 地址<input id="trMangaBase" type="url" placeholder="例如 http://192.168.1.100:5003" maxlength="300"></label>
+                    </div>
+                  </div>
+
+                  <div id="trLayer2Fields" class="trLayerBlock">
+                    <div class="trLayerTitle">
+                      <span class="trLayerBadge">第二层</span>
+                      <strong>翻译层（文本翻译 / 口语化润色）</strong>
+                    </div>
+                    <label id="trMtProviderWrap">翻译提供方
+                      <select id="trMtProvider">
+                        <optgroup label="机器翻译 API（稳定快速）">
                           <option value="deeplx">DeepLX（自建）</option>
                           <option value="deepl">DeepL 官方 API</option>
                           <option value="libretranslate">LibreTranslate（完全本地离线）</option>
                           <option value="baidu">百度翻译 API</option>
                           <option value="google">Google 机翻（免 Key）</option>
-                          <option value="openai_text">本地纯文本 LLM（SakuraLLM / Ollama）</option>
-                        </select>
-                      </label>
+                        </optgroup>
+                        <optgroup label="大语言模型（纯文本口语翻译）">
+                          <option value="llm">OpenAI 兼容大模型（GPT / DeepSeek / SakuraLLM / Ollama）</option>
+                        </optgroup>
+                      </select>
+                    </label>
+
+                    <div id="trMtFields">
+                      <label>机翻 API 地址<input id="trMtBase" type="url" placeholder="例如 http://192.168.1.100:1188/translate" maxlength="300"></label>
+                      <div class="formGrid2">
+                        <label id="trMtAppWrap" hidden>百度 App ID<input id="trMtAppId" placeholder="填写百度翻译 App ID" maxlength="128"></label>
+                        <label id="trMtKeyWrap">机翻 API Key<input id="trMtKey" type="password" autocomplete="off" placeholder="留空则保持已有密钥（无密钥可不填）" maxlength="512"></label>
+                      </div>
                     </div>
-                    <label>机翻 API 地址<input id="trMtBase" type="url" placeholder="例如 http://192.168.1.100:1188/translate" maxlength="300"></label>
-                    <div class="formGrid2">
-                      <label id="trMtAppWrap" hidden>百度 App ID<input id="trMtAppId" placeholder="填写百度翻译 App ID" maxlength="128"></label>
-                      <label id="trMtKeyWrap">机翻 API Key<input id="trMtKey" type="password" autocomplete="off" placeholder="留空则保持已有密钥（无密钥可不填）" maxlength="512"></label>
+
+                    <div id="trLlmFields" hidden>
+                      <small id="trLlmHint">仅将第一层识别出的纯文本对白发送给大模型（不上传图片），适合更自然、口语化的漫画台词翻译。</small>
+                      <label>OpenAI 兼容 API 地址<input id="trBase" type="url" placeholder="例如 https://api.openai.com/v1 或 http://192.168.1.100:11434/v1" maxlength="300"></label>
+                      <div class="formGrid2">
+                        <label>API Key（本地 Ollama 可留空）<input id="trKey" type="password" autocomplete="off" placeholder="留空则保持已有密钥" maxlength="512"></label>
+                        <label>模型名称<input id="trModel" placeholder="gpt-4o-mini / deepseek-chat / sakura-14b" maxlength="100"></label>
+                      </div>
                     </div>
                   </div>
 
-                  <div id="trMangaFields" hidden>
-                    <label>manga-image-translator HTTP 地址<input id="trMangaBase" type="url" placeholder="例如 http://192.168.1.100:5003" maxlength="300"></label>
-                  </div>
-
-                  <div id="trLlmFields" hidden>
-                    <small id="trLlmHint">提示：视觉大模型可能因审查策略拒答或延迟较高，仅推荐作为备选。</small>
-                    <label>OpenAI 兼容 API 地址<input id="trBase" type="url" placeholder="https://api.openai.com/v1" maxlength="300"></label>
-                    <div class="formGrid2">
-                      <label>API Key<input id="trKey" type="password" autocomplete="off" placeholder="留空则保持已有密钥" maxlength="512"></label>
-                      <label>模型名称<input id="trModel" placeholder="gpt-4o-mini / sakura-14b-qwen2.5" maxlength="100"></label>
+                  <div class="trLayerBlock">
+                    <div class="trLayerTitle">
+                      <span class="trLayerBadge">嵌字</span>
+                      <strong>精译字体（后台整本精译使用）</strong>
                     </div>
+                    <label>嵌字字体
+                      <select id="trFontSelect">
+                        <option value="">自动（优先自定义字体，否则内置霞鹜漫黑）</option>
+                      </select>
+                    </label>
+                    <input type="file" id="trFontFile" accept=".ttf,.otf,.ttc" hidden>
+                    <div class="trMirrorBar">
+                      <button type="button" id="trUploadFontBtn">上传自定义字体 (.ttf/.otf/.ttc)</button>
+                      <button type="button" id="trDeleteFontBtn" class="dangerBtn" hidden>删除此自定义字体</button>
+                    </div>
+                    <small id="trFontHint" class="metaHint">默认内置「霞鹜漫黑」漫画字体，比系统默认无衬线体更贴合漫画气泡；也可上传自己喜欢的字体。</small>
                   </div>
 
                   <label>目标语言<input id="trLang" placeholder="简体中文" maxlength="32"></label>

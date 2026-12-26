@@ -1,6 +1,8 @@
 aiohttp>=3.10,<4
 cryptography>=42
 lxml>=5
+numpy>=1.26
+onnxruntime>=1.18
 pillow>=10
 pymupdf>=1.24
 smbprotocol>=1.14

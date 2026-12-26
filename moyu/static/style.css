@@ -837,8 +837,176 @@ form small {
 #trLlmHint {
   display: block;
   text-align: left;
-  color: var(--accent);
+  color: var(--muted);
   margin-top: 10px;
+}
+
+.trLayerBlock {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  background: var(--bg);
+}
+
+.trLayerTitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: 14px;
+}
+
+.trLayerBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  border: 1px solid #d9522e44;
+  background: #d9522e12;
+  white-space: nowrap;
+}
+
+.trMirrorBar {
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.trMirrorBar button {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.onnxModelBox {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  background: var(--paper);
+}
+
+.onnxModelList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.onnxModelRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.onnxModelRow:last-child {
+  border-bottom: 0;
+}
+
+.onnxModelInfo {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.onnxModelInfo strong {
+  font-size: 13px;
+}
+
+.onnxModelInfo small {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.onnxWarn {
+  color: var(--accent);
+  display: block;
+  margin-bottom: 6px;
+}
+
+.okPill {
+  color: #15803d;
+  border-color: #15803d44;
+  background: #16a34a14;
+}
+
+.dark .okPill {
+  color: #86efac;
+  border-color: #86efac44;
+  background: #22c55e1f;
+}
+
+.onnxModelRight {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.miniBtn {
+  padding: 3px 9px;
+  font-size: 12px;
+}
+
+.variantCard small {
+  display: block;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.variantPills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.variantPill {
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  cursor: pointer;
+}
+
+.variantPill.active {
+  color: var(--accent);
+  border-color: #d9522e88;
+  background: #d9522e14;
+  font-weight: 600;
+}
+
+.variantActions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.variantActions small {
+  margin-right: auto;
+  margin-top: 0;
+}
+
+#readerLangSelect {
+  padding: 5px 8px;
+  font-size: 12px;
+  border-radius: 8px;
+  background: #1f2226;
+  color: #f4f4f5;
+  border: 1px solid #3f444c;
+  max-width: 140px;
 }
 
 #bookmarksList > div,

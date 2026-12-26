@@ -256,11 +256,12 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["parsed"][book_key]["lang"], "日本語")
         self.assertEqual(res["parsed"][book_key]["title"], "テスト作品")
 
-        # Configure translation API & mock Vision response
+        # Configure two-layer translation (built-in ONNX + colloquial text LLM)
         cfg = await self._api(
             "/translate/config",
             {
-                "engine": "vision_llm",
+                "ocr_engine": "onnx",
+                "mt_provider": "llm",
                 "api_base": "https://api.example.com/v1",
                 "api_key": "sk-test",
                 "model": "gpt-4o-mini",
@@ -269,18 +270,39 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(cfg["enabled"])
         self.assertTrue(cfg["has_key"])
+        self.assertEqual(cfg["ocr_engine"], "onnx")
+        self.assertEqual(cfg["mt_provider"], "llm")
 
-        fake_blocks = [
-            {"x": 5.0, "y": 5.0, "w": 30.0, "h": 15.0, "orig": "テスト", "trans": "测试"}
+        fake_ocr_blocks = [
+            {"x": 5.0, "y": 5.0, "w": 30.0, "h": 15.0, "orig": "テスト", "trans": ""}
         ]
-        with mock.patch.object(
-            self.app[TRANSLATOR_KEY], "_call_vision_api", return_value=fake_blocks
+        with (
+            mock.patch.object(
+                self.app[TRANSLATOR_KEY].onnx_ocr, "run_ocr", return_value=fake_ocr_blocks
+            ),
+            mock.patch.object(
+                self.app[TRANSLATOR_KEY], "_translate_texts_mt", return_value=["测试"]
+            ),
         ):
             tr = await self._api(f"/translate/{book_key}/1", {"force": False})
-            self.assertEqual(tr["blocks"], fake_blocks)
+            self.assertEqual(tr["blocks"][0]["trans"], "测试")
             self.assertFalse(tr["cached"])
             tr2 = await self._api(f"/translate/{book_key}/1", {"force": False})
             self.assertTrue(tr2["cached"])
+
+        # ONNX model & font endpoints (admin only)
+        ms = await self._api("/translate/models?mode=auto")
+        self.assertIn("groups", ms)
+        self.assertIn("detector", ms["groups"])
+        self.assertIn("charspot_nano", ms["groups"])
+        self.assertIn("charspot_small", ms["groups"])
+        self.assertIn("lama", ms["groups"])
+        fonts_res = await self._api("/translate/fonts")
+        self.assertIn("fonts", fonts_res)
+
+        # /books returns variants dict
+        books_res = await self._api("/books")
+        self.assertIn("variants", books_res)
 
     async def test_favorites_bookmarks_batch_backups_and_pwa(self) -> None:
         # PWA static assets are publicly accessible

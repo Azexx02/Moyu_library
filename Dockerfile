@@ -62,22 +62,23 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         7zip \
         libarchive-tools \
-        tesseract-ocr \
-        tesseract-ocr-jpn \
-        tesseract-ocr-jpn-vert \
-        tesseract-ocr-chi-sim \
-        tesseract-ocr-chi-tra \
-        tesseract-ocr-eng \
-        tesseract-ocr-kor \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY --chown=moyu:moyu moyu /app/moyu
+COPY --chown=moyu:moyu scripts/prefetch_onnx_models.py /app/scripts/prefetch_onnx_models.py
+
+ARG MOYU_HF_ENDPOINT=https://huggingface.co
+RUN mkdir -p /app/models/onnx /app/fonts \
+    && python /app/scripts/prefetch_onnx_models.py /app/models/onnx --hf-endpoint "${MOYU_HF_ENDPOINT}" --fonts-dir /app/fonts \
+    && chown -R moyu:moyu /app/models /app/fonts
 
 ENV HOME=/tmp \
     MOYU_STATE_DIR=/var/lib/moyu \
+    MOYU_BUILTIN_MODELS_DIR=/app/models/onnx \
+    MOYU_BUILTIN_FONTS_DIR=/app/fonts \
     MOYU_LOCAL_ROOTS=/library \
     MOYU_OFFICE_SOCKET=/run/moyu-office/convert \
     MOYU_PORT=8443 \

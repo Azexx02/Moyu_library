@@ -1,4 +1,4 @@
-# 默认单容器一体化部署方案（内置 LibreOffice、Tesseract OCR、7zip/bsdtar 与中文字体）
+# 默认单容器一体化部署方案（内置 LibreOffice、轻量 ONNX 漫画 OCR、7zip/bsdtar 与中文字体）
 # 直接拉取 GHCR 镜像即可启动，无需克隆源码：
 #   docker compose up -d
 # 如需从本地源码构建，请叠加 docker-compose.build.yml：
@@ -35,7 +35,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    mem_limit: 2g
+    # 如不启用后台 LaMa 整页擦字批处理，可按需调低至 2g
+    mem_limit: 4g
     restart: unless-stopped
 
 volumes:

@@ -132,6 +132,21 @@ CREATE TABLE IF NOT EXISTS archive_meta_cache(
     parsed_json TEXT NOT NULL,
     stamp REAL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS book_variants(
+    scope TEXT NOT NULL,
+    book TEXT NOT NULL,
+    lang TEXT NOT NULL,
+    lang_slug TEXT NOT NULL,
+    status TEXT NOT NULL,
+    total_pages INTEGER DEFAULT 0,
+    done_pages INTEGER DEFAULT 0,
+    use_lama INTEGER DEFAULT 1,
+    is_private INTEGER DEFAULT 0,
+    error TEXT DEFAULT '',
+    created_at REAL DEFAULT 0,
+    updated_at REAL DEFAULT 0,
+    PRIMARY KEY(scope, book, lang)
+);
 """
 
 

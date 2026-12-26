@@ -39,6 +39,7 @@ from moyu.storage import (
 )
 from moyu.sysconfig import SystemConfigService
 from moyu.translate import TranslationService
+from moyu.variants import BookVariantService
 
 ALLOWED_UPLOAD_EXTS = frozenset(DOC_EXTS + ALL_ARCHIVE_EXTS)
 
@@ -88,6 +89,7 @@ SHELVES_KEY = web.AppKey("shelves", ShelfService)
 DOCUMENTS_KEY = web.AppKey("documents", DocumentService)
 TRANSLATOR_KEY = web.AppKey("translator", TranslationService)
 SYSCONFIG_KEY = web.AppKey("sysconfig", SystemConfigService)
+VARIANTS_KEY = web.AppKey("variants", BookVariantService)
 
 PUBLIC_PATHS = frozenset(
     {"/", "/app.js", "/style.css", "/signin", "/manifest.json", "/icon.svg", "/sw.js"}
@@ -106,6 +108,13 @@ NO_LIB_PATHS = frozenset(
         "/libraries",
         "/libraries/delete",
         "/translate/config",
+        "/translate/models",
+        "/translate/models/download",
+        "/translate/models/delete",
+        "/translate/fonts",
+        "/translate/fonts/upload",
+        "/translate/fonts/delete",
+        "/variants/jobs",
         "/system/config",
         "/sessions",
         "/audit",
@@ -282,6 +291,7 @@ def create_app(config: Config | None = None) -> web.Application:
     shelves = ShelfService(db)
     documents = DocumentService(accounts, cfg)
     translator = TranslationService(db, cfg)
+    variants = BookVariantService(db, translator, cfg.state_dir)
 
     attempts: dict[str, list[float]] = collections.defaultdict(list)
     image_limits = asyncio.Semaphore(16)
@@ -767,6 +777,22 @@ def create_app(config: Config | None = None) -> web.Application:
             if is_virtual
             else {}
         )
+        shared_keys = (
+            {item[0] for item in batch if not (len(item) > 3 and item[3]) and lib.is_key_shared(item[0])}
+            if is_virtual
+            else (
+                {item[0] for item in batch if not (len(item) > 3 and item[3])}
+                if bool(request["a"].get("lib_shared"))
+                else set()
+            )
+        )
+        book_keys = [item[0] for item in batch if not (len(item) > 3 and item[3])]
+        visible_variants = variants.list_visible_variants(
+            owner,
+            book_keys,
+            private_mode=private_mode,
+            shared_keys=shared_keys,
+        )
         return web.json_response(
             {
                 "items": batch,
@@ -778,6 +804,7 @@ def create_app(config: Config | None = None) -> web.Application:
                     extra_private_keys=extra_priv,
                 ),
                 "parsed": parsed_slice,
+                "variants": visible_variants,
                 "progress": (
                     shelves.get_progress(
                         owner,
@@ -844,6 +871,50 @@ def create_app(config: Config | None = None) -> web.Application:
             book = lib.books[key]
             index = int(request.match_info["n"])
             is_download = request.query.get("download") == "1" and index > 0
+            variant_lang = request.query.get("variant", "").strip()[:32]
+            variant_fallback = False
+            if variant_lang and index > 0 and not is_download:
+                priv_mode = bool(request["a"].get("private_mode"))
+                is_priv_lib = bool(request["a"].get("lib_private"))
+                if isinstance(lib, CompositeLibrary):
+                    is_priv_item = is_priv_lib or lib.is_key_private(key)
+                    is_shared_item = (not is_priv_item) and lib.is_key_shared(key)
+                else:
+                    is_priv_item = is_priv_lib
+                    is_shared_item = (not is_priv_item) and bool(request["a"].get("lib_shared"))
+                if not (is_priv_item and not priv_mode):
+                    hit = variants.read_variant_page(
+                        request["u"]["name"],
+                        key,
+                        index,
+                        variant_lang,
+                        private_mode=priv_mode,
+                        is_shared=is_shared_item,
+                    )
+                    if hit is not None:
+                        v_bytes, v_priv = hit
+                        v_headers = {"X-Moyu-Variant": "1"}
+                        if priv_mode or v_priv:
+                            v_headers["Cache-Control"] = "no-store"
+                        else:
+                            v_etag = f'W/"v-{key}-{index}-{len(v_bytes)}"'
+                            if request.headers.get("If-None-Match") == v_etag:
+                                return web.Response(
+                                    status=304,
+                                    headers={
+                                        "ETag": v_etag,
+                                        "Cache-Control": "private, max-age=86400",
+                                        "X-Moyu-Variant": "1",
+                                    },
+                                )
+                            v_headers["ETag"] = v_etag
+                            v_headers["Cache-Control"] = "private, max-age=86400"
+                        return web.Response(
+                            body=v_bytes,
+                            content_type="image/webp",
+                            headers=v_headers,
+                        )
+                    variant_fallback = True
             opt = (request.query.get("opt") == "1") and not is_download
             ck = (id(lib), key, index, opt)
 
@@ -903,21 +974,27 @@ def create_app(config: Config | None = None) -> web.Application:
                     },
                 )
             if request["a"].get("private_mode"):
+                hdrs = {"Cache-Control": "no-store"}
+                if variant_fallback:
+                    hdrs["X-Moyu-Variant-Fallback"] = "1"
                 return web.Response(
                     body=body,
                     content_type=f"image/{mime}",
-                    headers={"Cache-Control": "no-store"},
+                    headers=hdrs,
                 )
             etag = f'W/"i-{key}-{index}-{"o" if opt else "r"}-{len(body)}"'
             if request.headers.get("If-None-Match") == etag:
-                return web.Response(
-                    status=304,
-                    headers={"ETag": etag, "Cache-Control": "private, max-age=86400"},
-                )
+                hdrs = {"ETag": etag, "Cache-Control": "private, max-age=86400"}
+                if variant_fallback:
+                    hdrs["X-Moyu-Variant-Fallback"] = "1"
+                return web.Response(status=304, headers=hdrs)
+            hdrs = {"ETag": etag, "Cache-Control": "private, max-age=86400"}
+            if variant_fallback:
+                hdrs["X-Moyu-Variant-Fallback"] = "1"
             return web.Response(
                 body=body,
                 content_type=f"image/{mime}",
-                headers={"ETag": etag, "Cache-Control": "private, max-age=86400"},
+                headers=hdrs,
             )
         except Exception:
             return fail("图片读取失败", 404)
@@ -1108,6 +1185,7 @@ def create_app(config: Config | None = None) -> web.Application:
                 ]
                 for ip in stale_ips:
                     attempts.pop(ip, None)
+                translator.maybe_unload_idle_models()
 
         job = asyncio.create_task(_loop())
         try:
@@ -1124,6 +1202,7 @@ def create_app(config: Config | None = None) -> web.Application:
                     lib_obj = session["lib"]
                     _evict_lib_caches(id(lib_obj))
                     await asyncio.to_thread(lib_obj.disconnect)
+            await variants.close()
             await translator.close()
             db.close()
 
@@ -1137,6 +1216,7 @@ def create_app(config: Config | None = None) -> web.Application:
     app[DOCUMENTS_KEY] = documents
     app[TRANSLATOR_KEY] = translator
     app[SYSCONFIG_KEY] = sysconfig
+    app[VARIANTS_KEY] = variants
     app.cleanup_ctx.append(reap_sessions)
 
     app.router.add_get("/health", health)
@@ -1157,6 +1237,19 @@ def create_app(config: Config | None = None) -> web.Application:
             web.get(r"/thumb/{key}/{page:\d+}", shelves.handle_thumb),
             web.get("/translate/config", translator.handle_config),
             web.post("/translate/config", translator.handle_config),
+            web.get("/translate/models", translator.handle_models_status),
+            web.post("/translate/models/download", translator.handle_models_download),
+            web.post("/translate/models/delete", translator.handle_models_delete),
+            web.get("/translate/fonts", translator.handle_fonts_list),
+            web.post("/translate/fonts/upload", translator.handle_fonts_upload),
+            web.post("/translate/fonts/delete", translator.handle_fonts_delete),
+            web.get("/variants/jobs", variants.handle_list_jobs),
+            web.get("/variants/{key}", variants.handle_book_variants),
+            web.post("/variants/{key}/start", variants.handle_start),
+            web.post("/variants/{key}/pause", variants.handle_pause),
+            web.post("/variants/{key}/delete", variants.handle_delete),
+            web.post(r"/variants/{key}/{page:\d+}/rebake", variants.handle_rebake_page),
+            web.get("/variants/{key}/export", variants.handle_export),
             web.get("/system/config", sysconfig.handle_config),
             web.post("/system/config", sysconfig.handle_config),
             web.post(r"/translate/{key}/{page:\d+}", translator.handle_translate),

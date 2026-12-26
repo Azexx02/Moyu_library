@@ -14,6 +14,14 @@ let activeProto = "smb";
 let shelves = [];
 let catalog = {};
 let parsedMeta = {};
+let bookVariants = {};
+let activeVariant = "";
+let peekOriginalPages = new Set();
+const variantBust = new Map();
+let detailPollTimer = null;
+let selectedDetailLang = "";
+let lastLamaReady = false;
+let availableFonts = [];
 let activeShelf = null;
 let detail = null;
 let detailOffset = 0;
@@ -46,7 +54,44 @@ function bindCoverImg(img, key) {
 }
 
 function pageImgUrl(key, pageNum) {
+  if (activeVariant && !peekOriginalPages.has(pageNum)) {
+    const bust = variantBust.get(transKey(key, pageNum));
+    return (
+      "/image/" +
+      key +
+      "/" +
+      pageNum +
+      "?variant=" +
+      encodeURIComponent(activeVariant) +
+      (bust ? "&_v=" + bust : "")
+    );
+  }
   return "/image/" + key + "/" + pageNum + (opts.imgQuality === "orig" ? "" : "?opt=1");
+}
+
+function getBookVariants(key) {
+  return Array.isArray(bookVariants[key]) ? bookVariants[key] : [];
+}
+
+function getReadyVariants(key) {
+  return getBookVariants(key).filter((v) => v.done_pages > 0);
+}
+
+function getStoredBookLang(key) {
+  try {
+    return store["bookLang:" + key] || "";
+  } catch {
+    return "";
+  }
+}
+
+function setStoredBookLang(key, lang) {
+  try {
+    if (lang) store["bookLang:" + key] = lang;
+    else delete store["bookLang:" + key];
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function cancelAutoTranslateQueue() {
@@ -302,6 +347,8 @@ function offline() {
   autoTranslate = false;
   cancelAutoTranslateQueue();
   translatingKeys.clear();
+  peekOriginalPages.clear();
+  activeVariant = "";
   preloadPool.clear();
   setTransStatus("");
   $("transPanel").hidden = true;
@@ -469,6 +516,7 @@ async function poll(id) {
   if (!items.length) {
     catalog = {};
     parsedMeta = {};
+    bookVariants = {};
     itemSources = {};
     sharedItems = new Set();
     privateProgressKeys = new Set(me?.private_mode ? j.private_progress || [] : []);
@@ -478,6 +526,7 @@ async function poll(id) {
   shelves = j.shelves || [];
   Object.assign(catalog, j.meta || {});
   Object.assign(parsedMeta, j.parsed || {});
+  Object.assign(bookVariants, j.variants || {});
   Object.assign(itemSources, j.item_sources || {});
   sourceErrors = Array.isArray(j.source_errors) ? j.source_errors : [];
   renderSourceFaultBanner();
@@ -528,10 +577,20 @@ function info(b) {
   const raw = b[1].replace(/\.(?:zip|cbz)$/i, "").replace(/^\d{4,}\s*-\s*/, "");
   const found = raw.match(/^(?:\([^)]*\)\s*)?[\[【]([^\]】]+)[\]】]\s*(.+)$/);
   const parsed = parsedMeta[b[0]] || {};
+  const origLang = meta.lang || parsed.lang || "";
+  const readyLangs = getReadyVariants(b[0]).map((v) => v.lang);
+  const langs = readyLangs.length
+    ? [...new Set([origLang || "原版", ...readyLangs])]
+    : origLang
+      ? [origLang]
+      : [];
   return {
     title: meta.title || parsed.title || found?.[2] || raw,
     author: meta.author || parsed.author || found?.[1] || "",
-    lang: meta.lang || parsed.lang || "",
+    lang: origLang || readyLangs[0] || "",
+    origLang,
+    langs,
+    availableLangs: langs,
     intro: meta.intro || parsed.intro || "",
     tags: meta.tags?.length ? meta.tags : parsed.tags || [],
     shelf: meta.shelf || "",
@@ -549,7 +608,8 @@ function badgeList(box, m, itemKey = "") {
     box.append(make("span", "sourceBadge", itemSources[itemKey]));
   }
   if (m.shelf) box.append(make("span", "shelfBadge", m.shelf));
-  if (m.lang) box.append(make("span", "langBadge", m.lang));
+  const langList = m.langs?.length ? m.langs : m.lang ? [m.lang] : [];
+  for (const lg of langList) box.append(make("span", "langBadge", lg));
   for (const tag of m.tags) box.append(make("span", "tag", "# " + tag));
 }
 
@@ -614,6 +674,7 @@ function resetLibrary() {
   $("langFilter").value = "";
   catalog = {};
   parsedMeta = {};
+  bookVariants = {};
   itemSources = {};
   sharedItems.clear();
   sourceErrors = [];
@@ -838,9 +899,9 @@ function draw() {
     }
     if (!i) {
       for (const t of m.tags) tags.add(t);
-      if (m.lang) langs.add(m.lang);
+      for (const al of m.langs?.length ? m.langs : m.lang ? [m.lang] : []) langs.add(al);
     }
-    const haystack = [b[1], b[4], m.title, m.author, m.lang, m.intro, ...m.tags]
+    const haystack = [b[1], b[4], m.title, m.author, m.lang, ...(m.langs || []), m.intro, ...m.tags]
       .join(" ")
       .toLowerCase();
     if (!q || haystack.includes(q)) list.push(b);
@@ -990,7 +1051,11 @@ function draw() {
     ? list.filter((b) => !b[3] && info(b).tags.includes(sel.value))
     : list;
   if (filter <= 0 && langSel.value) {
-    result = result.filter((b) => !b[3] && info(b).lang === langSel.value);
+    result = result.filter((b) => {
+      if (b[3]) return false;
+      const m = info(b);
+      return m.lang === langSel.value || (m.availableLangs || []).includes(langSel.value);
+    });
   }
   if (filter <= 0 && statusFilter !== "all") {
     result = result.filter((b) => {
@@ -1362,11 +1427,120 @@ function thumbnails(container, b) {
   container.replaceChildren(grid);
 }
 
+function stopDetailPoll() {
+  if (detailPollTimer) {
+    clearTimeout(detailPollTimer);
+    detailPollTimer = null;
+  }
+}
+
+function variantStatusLabel(v) {
+  if (v.status === "done") return "已精译";
+  if (v.status === "running") return `精译中 ${v.done_pages}/${v.total_pages}`;
+  if (v.status === "queued") return "排队中";
+  if (v.status === "paused") return `已暂停 ${v.done_pages}/${v.total_pages}`;
+  if (v.status === "failed") return `失败 ${v.done_pages}/${v.total_pages}`;
+  return `${v.done_pages}/${v.total_pages}`;
+}
+
+function renderDetailVariants() {
+  const card = $("detailVariants");
+  const pills = $("variantPills");
+  const actions = $("variantActions");
+  if (!card || !pills || !detail || detail[3]) {
+    if (card) card.hidden = true;
+    return;
+  }
+  card.hidden = false;
+  const key = detail[0];
+  const m = info(detail);
+  const vars = getBookVariants(key);
+  const readyLangs = new Set(vars.filter((v) => v.done_pages > 0).map((v) => v.lang));
+  if (selectedDetailLang && !vars.some((v) => v.lang === selectedDetailLang)) {
+    selectedDetailLang = "";
+  }
+
+  pills.replaceChildren();
+  const origBtn = make(
+    "button",
+    "variantPill" + (!selectedDetailLang ? " active" : ""),
+    `原版${m.origLang ? ` (${m.origLang})` : ""}`
+  );
+  origBtn.type = "button";
+  origBtn.onclick = () => {
+    selectedDetailLang = "";
+    setStoredBookLang(key, "");
+    renderDetailVariants();
+  };
+  pills.append(origBtn);
+
+  for (const v of vars) {
+    const btn = make(
+      "button",
+      "variantPill" + (selectedDetailLang === v.lang ? " active" : ""),
+      `${v.lang} · ${variantStatusLabel(v)}`
+    );
+    btn.type = "button";
+    btn.onclick = () => {
+      selectedDetailLang = v.lang;
+      if (readyLangs.has(v.lang)) setStoredBookLang(key, v.lang);
+      renderDetailVariants();
+    };
+    pills.append(btn);
+  }
+
+  const selVar = vars.find((v) => v.lang === selectedDetailLang);
+  if (!selVar) {
+    actions.hidden = true;
+  } else {
+    actions.hidden = false;
+    const lamaTxt = selVar.use_lama ? "LaMa 整页擦字" : "底色填充";
+    const errTxt = selVar.error ? ` · ${selVar.error}` : "";
+    $("variantStatusText").textContent = `${selVar.lang} · ${variantStatusLabel(selVar)} · ${lamaTxt}${errTxt}`;
+    $("variantPauseBtn").hidden = !(selVar.status === "running" || selVar.status === "queued");
+    $("variantResumeBtn").hidden = !(selVar.status === "paused" || selVar.status === "failed");
+    $("variantExportBtn").hidden = selVar.done_pages <= 0;
+    $("variantDeleteBtn").hidden = false;
+  }
+  const hasReady = readyLangs.size > 0;
+  $("resumeBook").textContent =
+    selectedDetailLang && readyLangs.has(selectedDetailLang)
+      ? `用 ${selectedDetailLang} 阅读`
+      : progress[key]
+        ? "继续阅读"
+        : "开始阅读";
+  if (hasReady) {
+    const langText = m.langs?.length ? m.langs.join(" / ") : m.lang;
+    $("byline").textContent =
+      "作者　" + (m.author || "未标注") + (langText ? "　·　语言 " + langText : "") + "　·　" + detail[2] + " 页";
+  }
+}
+
+async function refreshDetailVariants() {
+  if (!detail || detail[3]) return;
+  const key = detail[0];
+  try {
+    const res = await request("/variants/" + key);
+    if (!detail || detail[0] !== key) return;
+    bookVariants[key] = res.variants || [];
+    lastLamaReady = !!res.lama_ready;
+    paintDetail();
+    const active = (res.variants || []).some((v) => v.status === "running" || v.status === "queued");
+    if (active) {
+      stopDetailPoll();
+      detailPollTimer = setTimeout(refreshDetailVariants, 2500);
+    }
+  } catch {
+    // ignore transient poll failure
+  }
+}
+
 function paintDetail() {
   const m = info(detail);
   $("detailTitle").textContent = m.title;
+  const langText = m.langs?.length ? m.langs.join(" / ") : m.lang;
   $("byline").textContent =
-    "作者　" + (m.author || "未标注") + (m.lang ? "　·　语言 " + m.lang : "") + "　·　" + detail[2] + " 页";
+    "作者　" + (m.author || "未标注") + (langText ? "　·　语言 " + langText : "") + "　·　" + detail[2] + " 页";
   $("intro").textContent = m.intro || "暂无简介";
   $("resumeBook").textContent = progress[detail[0]] ? "继续阅读" : "开始阅读";
   $("favDetailBtn").textContent = m.favorite ? "★ 已收藏" : "☆ 收藏";
@@ -1376,33 +1550,102 @@ function paintDetail() {
   $("privDetailBtn").textContent = isPriv ? "移回普通空间" : "移入独立空间";
   $("privDetailBtn").classList.toggle("isFav", isPriv);
   badgeList($("detailTags"), m, detail[0]);
+  renderDetailVariants();
 }
 
 $("favDetailBtn").onclick = () => detail && toggleFavorite(detail[0]);
 $("privDetailBtn").onclick = () =>
   detail && toggleItemsPrivate([detail[0]], !privateItems.has(detail[0]));
 
+$("openBakeBtn").onclick = async () => {
+  if (!detail) return;
+  $("bakeError").textContent = "";
+  try {
+    const cfg = await request("/translate/config");
+    $("bakeLang").value = cfg.target_lang || "简体中文";
+    if (cfg.onnx_status) lastLamaReady = !!cfg.onnx_status.lama_ready;
+  } catch {
+    $("bakeLang").value = "简体中文";
+  }
+  $("bakeUseLama").checked = lastLamaReady;
+  $("bakeLamaHint").textContent = lastLamaReady
+    ? "已检测到 LaMa 模型，批处理完成后会自动释放内存。"
+    : "尚未下载 LaMa 模型（206 MB），可取消勾选先用底色填充模式，或前往「管理中心 → 翻译与日志」下载。";
+  $("bakeDialog").showModal();
+};
+$("cancelBake").onclick = () => $("bakeDialog").close();
+$("bakeForm").onsubmit = async (e) => {
+  e.preventDefault();
+  if (!detail) return;
+  const lang = $("bakeLang").value.trim();
+  if (!lang) return;
+  try {
+    await request("/variants/" + detail[0] + "/start", {
+      lang,
+      use_lama: $("bakeUseLama").checked,
+    });
+    selectedDetailLang = lang;
+    $("bakeDialog").close();
+    await refreshDetailVariants();
+  } catch (err) {
+    $("bakeError").textContent = err.message;
+  }
+};
+$("variantPauseBtn").onclick = async () => {
+  if (!detail || !selectedDetailLang) return;
+  await request("/variants/" + detail[0] + "/pause", { lang: selectedDetailLang });
+  await refreshDetailVariants();
+};
+$("variantResumeBtn").onclick = async () => {
+  if (!detail || !selectedDetailLang) return;
+  const sel = getBookVariants(detail[0]).find((v) => v.lang === selectedDetailLang);
+  await request("/variants/" + detail[0] + "/start", {
+    lang: selectedDetailLang,
+    use_lama: sel ? sel.use_lama : lastLamaReady,
+  });
+  await refreshDetailVariants();
+};
+$("variantExportBtn").onclick = () => {
+  if (!detail || !selectedDetailLang) return;
+  location.href = `/variants/${detail[0]}/export?lang=${encodeURIComponent(selectedDetailLang)}`;
+};
+$("variantDeleteBtn").onclick = async () => {
+  if (!detail || !selectedDetailLang) return;
+  if (!confirm(`确认删除「${selectedDetailLang}」精译版本？原书文件不会受影响。`)) return;
+  await request("/variants/" + detail[0] + "/delete", { lang: selectedDetailLang });
+  if (getStoredBookLang(detail[0]) === selectedDetailLang) setStoredBookLang(detail[0], "");
+  selectedDetailLang = "";
+  await refreshDetailVariants();
+};
+
 function showDetail(b) {
   detail = b;
+  const savedLang = getStoredBookLang(b[0]);
+  const vars = getBookVariants(b[0]);
+  selectedDetailLang = vars.some((v) => v.lang === savedLang) ? savedLang : "";
   listOffset = scrollY;
   history.pushState({ detail: true }, "", "#details");
   $("browse").hidden = true;
   $("details").hidden = false;
   bindCoverImg($("detailCover"), b[0]);
   paintDetail();
+  refreshDetailVariants();
   thumbnails($("strip"), b);
   window.scrollTo(0, 0);
 }
 
 function closeDetail() {
   if (!detail) return;
+  stopDetailPoll();
   detail = null;
+  selectedDetailLang = "";
   $("browse").hidden = false;
   $("details").hidden = true;
   $("strip").replaceChildren();
   $("detailCover").removeAttribute("src");
   if ($("gallery").open) $("gallery").close();
   if ($("editMeta").open) $("editMeta").close();
+  if ($("bakeDialog").open) $("bakeDialog").close();
   draw();
   window.scrollTo(0, listOffset);
 }
@@ -1410,7 +1653,12 @@ function closeDetail() {
 function readDetail(n) {
   detailOffset = scrollY;
   $("details").hidden = true;
-  openBook(detail, n);
+  const readyVars = getReadyVariants(detail[0]);
+  const useLang =
+    selectedDetailLang && readyVars.some((v) => v.lang === selectedDetailLang)
+      ? selectedDetailLang
+      : "";
+  openBook(detail, n, useLang);
 }
 
 $("resumeBook").onclick = $("bigCover").onclick = () => readDetail();
@@ -1474,7 +1722,7 @@ $("organize").onclick = () => {
   const saved = catalog[detail[0]] || {};
   $("comicTitle").value = saved.title || m.title || "";
   $("author").value = m.author;
-  $("comicLang").value = m.lang;
+  $("comicLang").value = m.origLang ?? m.lang;
   $("summary").value = m.intro;
   $("labels").value = m.tags.join("，");
   const sel = $("destination");
@@ -1601,8 +1849,34 @@ function setTransStatus(msg, autoClearMs = 0) {
 function updateTransButtons() {
   if (!book) return;
   const pages = getVisiblePages();
-  const hasAny = pages.some((i) => pageTranslations.has(transKey(book[0], i)));
+  const isBaked = !!activeVariant;
+  const hasAny = !isBaked && pages.some((i) => pageTranslations.has(transKey(book[0], i)));
   const mode = getTransMode();
+
+  const readyVars = getReadyVariants(book[0]);
+  const langSel = $("readerLangSelect");
+  if (langSel) {
+    langSel.hidden = !readyVars.length;
+    if (readyVars.length) {
+      const m = info(book);
+      const wantOpts = ["", ...readyVars.map((v) => v.lang)];
+      const curOpts = [...langSel.options].map((o) => o.value);
+      if (wantOpts.join("\0") !== curOpts.join("\0")) {
+        langSel.replaceChildren(new Option(`原版${m.origLang ? ` (${m.origLang})` : ""}`, ""));
+        for (const v of readyVars) langSel.add(new Option(v.lang, v.lang));
+      }
+      langSel.value = activeVariant;
+    }
+  }
+
+  const peeking = isBaked && pages.some((p) => peekOriginalPages.has(p));
+  $("peekOrigBtn").hidden = !isBaked;
+  $("peekOrigBtn").textContent = peeking ? "回译页" : "看原页";
+  $("peekOrigBtn").classList.toggle("active", peeking);
+  $("rebakePageBtn").hidden = !isBaked;
+
+  $("translatePageBtn").hidden = isBaked;
+  $("autoTranslateBtn").hidden = isBaked;
   $("translatePageBtn").classList.toggle("active", hasAny && showTranslation && !autoTranslate);
   $("autoTranslateBtn").classList.toggle("active", autoTranslate);
   $("autoTranslateBtn").textContent = autoTranslate ? "自动译:开" : "自动译";
@@ -1614,6 +1888,57 @@ function updateTransButtons() {
   $("transModeSelect").value = mode;
   renderTransPanel();
 }
+
+$("readerLangSelect").onchange = () => {
+  if (!book) return;
+  activeVariant = $("readerLangSelect").value || "";
+  setStoredBookLang(book[0], activeVariant);
+  peekOriginalPages.clear();
+  preloadPool.clear();
+  autoTranslate = false;
+  cancelAutoTranslateQueue();
+  show(page);
+};
+
+function togglePeekOriginal() {
+  if (!book || !activeVariant) return;
+  const pages = getVisiblePages();
+  const anyPeeking = pages.some((p) => peekOriginalPages.has(p));
+  for (const p of pages) {
+    if (anyPeeking) peekOriginalPages.delete(p);
+    else peekOriginalPages.add(p);
+    const wrap = $("pages").querySelector(`.pageWrap[data-page="${p}"]`);
+    const img = wrap?.querySelector("img");
+    if (img) img.src = pageImgUrl(book[0], p);
+  }
+  updateTransButtons();
+}
+$("peekOrigBtn").onclick = togglePeekOriginal;
+
+$("rebakePageBtn").onclick = async () => {
+  if (!book || !activeVariant) return;
+  const btn = $("rebakePageBtn");
+  const pages = getVisiblePages();
+  btn.disabled = true;
+  setTransStatus("重译此页中…");
+  try {
+    for (const p of pages) {
+      await request(`/variants/${book[0]}/${p}/rebake`, { lang: activeVariant });
+      variantBust.set(transKey(book[0], p), String(Date.now()));
+      peekOriginalPages.delete(p);
+      const wrap = $("pages").querySelector(`.pageWrap[data-page="${p}"]`);
+      const img = wrap?.querySelector("img");
+      if (img) img.src = pageImgUrl(book[0], p);
+    }
+    preloadPool.clear();
+    setTransStatus("已完成重译", 2200);
+  } catch (err) {
+    setTransStatus("重译失败：" + err.message, 4500);
+  } finally {
+    btn.disabled = false;
+    updateTransButtons();
+  }
+};
 
 async function editTranslationBlock(key, pageNum, idx) {
   const entryData = pageTranslations.get(transKey(key, pageNum));
@@ -2165,9 +2490,17 @@ $("pretranslateBtn").onclick = async () => {
   }
 };
 
-function openBook(b, n) {
+function openBook(b, n, forceLang = null) {
   $("back").textContent = detail ? "‹ 详情" : "‹ 返回书库";
   book = b;
+  const readyVars = getReadyVariants(b[0]);
+  if (forceLang !== null) {
+    activeVariant = forceLang && readyVars.some((v) => v.lang === forceLang) ? forceLang : "";
+  } else {
+    const saved = getStoredBookLang(b[0]);
+    activeVariant = saved && readyVars.some((v) => v.lang === saved) ? saved : "";
+  }
+  peekOriginalPages.clear();
   autoTranslate = false;
   translatingKeys.clear();
   setTransStatus("");
@@ -2195,6 +2528,8 @@ function closeBook() {
   autoTranslate = false;
   cancelAutoTranslateQueue();
   translatingKeys.clear();
+  peekOriginalPages.clear();
+  activeVariant = "";
   preloadPool.clear();
   setTransStatus("");
   $("transPanel").hidden = true;
@@ -2222,6 +2557,7 @@ $("back").onclick = () => history.back();
 
 function showWebtoon(n) {
   cleanupWebtoonObserver();
+  peekOriginalPages.clear();
   const [key, , total] = book;
   page = Math.max(1, Math.min(n, total));
   $("range").value = page;
@@ -2291,6 +2627,7 @@ function show(n) {
     return;
   }
   cleanupWebtoonObserver();
+  peekOriginalPages.clear();
   const [key, , total] = book;
   page = Math.max(1, Math.min(n, total));
   const pages = getVisiblePages();
@@ -2418,6 +2755,13 @@ document.onkeydown = (e) => {
     return;
   }
   if (e.key === "Escape" && !document.fullscreenElement) history.back();
+  if (
+    (e.key === "o" || e.key === "O") &&
+    !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)
+  ) {
+    if (activeVariant) togglePeekOriginal();
+    return;
+  }
   if (["ArrowLeft", "ArrowRight", "PageDown", "PageUp", " "].includes(e.key)) {
     e.preventDefault();
     if (e.key.startsWith("Arrow")) side(e.key === "ArrowLeft" ? -1 : 1);
@@ -2787,29 +3131,262 @@ $("gate").onsubmit = async (e) => {
   }
 };
 
-function syncTranslateFields() {
-  const engine = $("trEngine").value;
-  const provider = $("trMtProvider").value;
-  $("trOcrMtFields").hidden = engine !== "ocr_mt";
-  $("trMangaFields").hidden = engine !== "manga_translator";
-  $("trLlmFields").hidden = !(
-    engine === "vision_llm" || (engine === "ocr_mt" && provider === "openai_text")
-  );
-  $("trLlmHint").hidden = engine !== "vision_llm";
-  $("trMtAppWrap").hidden = !(engine === "ocr_mt" && provider === "baidu");
-  $("trMtKeyWrap").hidden = !(engine === "ocr_mt" && provider !== "google" && provider !== "openai_text");
+let onnxPollTimer = null;
+
+function stopOnnxPoll() {
+  if (onnxPollTimer) {
+    clearTimeout(onnxPollTimer);
+    onnxPollTimer = null;
+  }
+}
+$("settings")?.addEventListener("close", stopOnnxPoll);
+
+function renderFontSelect(fonts, selected) {
+  availableFonts = Array.isArray(fonts) ? fonts : [];
+  const sel = $("trFontSelect");
+  if (!sel) return;
+  sel.replaceChildren(new Option("自动（优先自定义字体，否则内置霞鹜漫黑）", ""));
+  for (const f of availableFonts) {
+    sel.add(new Option(`${f.label}（${f.size_mb} MB）`, f.name));
+  }
+  sel.value = selected && availableFonts.some((f) => f.name === selected) ? selected : "";
+  syncFontDeleteBtn();
 }
 
-$("trEngine").onchange = syncTranslateFields;
+function syncFontDeleteBtn() {
+  const cur = $("trFontSelect")?.value || "";
+  const hit = availableFonts.find((f) => f.name === cur);
+  if ($("trDeleteFontBtn")) $("trDeleteFontBtn").hidden = !hit || !!hit.builtin;
+}
+
+function renderOnnxModelStatus(status) {
+  const list = $("trOnnxModelList");
+  const prog = $("trDownloadProgress");
+  const dlBtn = $("trDownloadModelsBtn");
+  const delBtn = $("trDeleteModelsBtn");
+  if (!list || !status) return;
+
+  lastLamaReady = !!status.lama_ready;
+  list.replaceChildren();
+  const groups = status.groups || {};
+  let anyUserDownloaded = false;
+  let missingRequired = false;
+
+  if (!status.runtime_available) {
+    list.append(
+      make(
+        "small",
+        "onnxWarn",
+        "当前环境未安装 ONNX Runtime 运行库（onnxruntime / numpy），请检查镜像版本。"
+      )
+    );
+  }
+
+  const dl = status.download || {};
+  for (const key of ["detector", "charspot_nano", "charspot_small", "ppocrv5", "lama"]) {
+    const g = groups[key];
+    if (!g) continue;
+    if (g.user_downloaded) anyUserDownloaded = true;
+    if (g.required_for_mode && !g.ready) missingRequired = true;
+
+    const row = make("div", "onnxModelRow");
+    const info = make("div", "onnxModelInfo");
+    info.append(
+      make("strong", "", `${g.label}（${g.size_mb} MB）`),
+      make("small", "", g.detail || "")
+    );
+    const right = make("div", "onnxModelRight");
+    const pillText = g.loaded
+      ? "已加载"
+      : g.builtin
+        ? "已内置"
+        : g.ready
+          ? "已下载"
+          : g.optional
+            ? "可选"
+            : "待下载";
+    const pillCls = g.ready
+      ? "metaPill okPill"
+      : g.required_for_mode
+        ? "metaPill accentPill"
+        : "metaPill";
+    right.append(make("span", pillCls, pillText));
+    if (!g.ready && status.runtime_available) {
+      const btn = make("button", "ghostBtn miniBtn", "下载");
+      btn.type = "button";
+      btn.disabled = !!dl.active;
+      btn.onclick = () => triggerModelDownload([key]);
+      right.append(btn);
+    }
+    row.append(info, right);
+    list.append(row);
+  }
+
+  if (dl.active) {
+    const cur = dl.current_file ? `正在下载 ${dl.current_file}` : "准备下载…";
+    prog.textContent = `${cur}（${dl.progress || 0}%）`;
+    dlBtn.disabled = true;
+    dlBtn.textContent = "下载中…";
+    delBtn.hidden = true;
+    if (!onnxPollTimer && $("settings")?.open) {
+      onnxPollTimer = setTimeout(() => {
+        onnxPollTimer = null;
+        loadOnnxModelStatus();
+      }, 1200);
+    }
+  } else {
+    stopOnnxPoll();
+    dlBtn.disabled = !status.runtime_available;
+    dlBtn.textContent = missingRequired ? "一键补全所需模型" : "校验 / 补全模型";
+    delBtn.hidden = !anyUserDownloaded;
+    if (dl.error) {
+      prog.textContent = `下载失败：${dl.error}`;
+    } else if (status.ready) {
+      prog.textContent = "基础识别模型已就绪，空闲 3 分钟自动释放内存；LaMa 仅在后台精译时按需加载。";
+    } else {
+      prog.textContent = "模型保存在 /var/lib/moyu/models/onnx（内置基础包只读）。";
+    }
+  }
+}
+
+async function triggerModelDownload(groups = null) {
+  try {
+    $("trDownloadModelsBtn").disabled = true;
+    const body = {
+      mode: $("trOnnxMode").value || "auto",
+      charspot_tier: $("trCharspotTier").value || "auto",
+      hf_endpoint: $("trHfEndpoint").value.trim(),
+    };
+    if (Array.isArray(groups) && groups.length) body.groups = groups;
+    const status = await request("/translate/models/download", body);
+    renderOnnxModelStatus(status);
+    if (!onnxPollTimer) {
+      onnxPollTimer = setTimeout(() => {
+        onnxPollTimer = null;
+        loadOnnxModelStatus();
+      }, 800);
+    }
+  } catch (err) {
+    $("trDownloadProgress").textContent = err.message;
+    $("trDownloadModelsBtn").disabled = false;
+  }
+}
+
+async function loadOnnxModelStatus() {
+  if (!me?.admin) return;
+  try {
+    const mode = $("trOnnxMode").value || "auto";
+    const tier = $("trCharspotTier").value || "auto";
+    const status = await request(
+      `/translate/models?mode=${encodeURIComponent(mode)}&charspot_tier=${encodeURIComponent(tier)}`
+    );
+    renderOnnxModelStatus(status);
+  } catch (e) {
+    $("trDownloadProgress").textContent = e.message;
+  }
+}
+
+function syncTranslateFields() {
+  const ocrEngine = $("trOcrEngine").value;
+  const provider = $("trMtProvider").value;
+  const isOnnx = ocrEngine === "onnx";
+  const isVision = ocrEngine === "vision_llm";
+  const isExternal = ocrEngine === "manga_translator";
+  $("trOnnxFields").hidden = !isOnnx;
+  $("trMangaFields").hidden = !isExternal;
+  $("trLayer2Fields").hidden = isExternal;
+  $("trMtProviderWrap").hidden = isExternal || isVision;
+  $("trMtFields").hidden = isExternal || isVision || provider === "llm";
+  $("trLlmFields").hidden = isExternal || (!isVision && provider !== "llm");
+  $("trMtAppWrap").hidden = isExternal || isVision || provider !== "baidu";
+  $("trMtKeyWrap").hidden =
+    isExternal || isVision || provider === "google" || provider === "llm";
+  if ($("trLlmHint")) {
+    $("trLlmHint").textContent = isVision
+      ? "视觉大模型直接看图完成全语种（西/法/德/俄/韩/泰等）识别与口语化翻译，同时支持实时气泡与后台 LaMa 精译；部分云端模型可能存在内容风控。"
+      : "仅将第一层识别出的纯文本对白发送给大模型（不上传图片），适合更自然、口语化的漫画台词翻译。";
+  }
+  if (isOnnx && me?.admin) {
+    loadOnnxModelStatus();
+  } else {
+    stopOnnxPoll();
+  }
+}
+
+$("trOcrEngine").onchange = syncTranslateFields;
+$("trOnnxMode").onchange = () => {
+  if ($("trOcrEngine").value === "onnx" && me?.admin) loadOnnxModelStatus();
+};
+$("trCharspotTier").onchange = () => {
+  if ($("trOcrEngine").value === "onnx" && me?.admin) loadOnnxModelStatus();
+};
 $("trMtProvider").onchange = syncTranslateFields;
+$("trFontSelect").onchange = syncFontDeleteBtn;
+$("trUploadFontBtn").onclick = () => $("trFontFile").click();
+$("trFontFile").onchange = async () => {
+  const file = $("trFontFile").files?.[0];
+  $("trFontFile").value = "";
+  if (!file) return;
+  const form = new FormData();
+  form.append("file", file);
+  try {
+    $("trUploadFontBtn").disabled = true;
+    const res = await fetch("/translate/fonts/upload", {
+      method: "POST",
+      headers: { "X-Moyu": "1" },
+      body: form,
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "字体上传失败");
+    renderFontSelect(data.fonts, data.selected);
+    $("notice").textContent = `已上传并选中字体：${data.name}`;
+  } catch (err) {
+    $("notice").textContent = err.message;
+  } finally {
+    $("trUploadFontBtn").disabled = false;
+  }
+};
+$("trDeleteFontBtn").onclick = async () => {
+  const name = $("trFontSelect").value;
+  if (!name || !confirm(`确认删除自定义字体「${name}」？`)) return;
+  try {
+    const res = await request("/translate/fonts/delete", { name });
+    renderFontSelect(res.fonts, res.selected);
+    $("notice").textContent = "已删除自定义字体。";
+  } catch (err) {
+    $("notice").textContent = err.message;
+  }
+};
+$("trHfOfficial").onclick = () => {
+  $("trHfEndpoint").value = "";
+};
+$("trHfMirror").onclick = () => {
+  $("trHfEndpoint").value = "https://hf-mirror.com";
+};
+$("trDownloadModelsBtn").onclick = () => triggerModelDownload(null);
+$("trDeleteModelsBtn").onclick = async () => {
+  if (!confirm("确认删除所有用户下载的 ONNX 模型？（Docker 内置基础模型不受影响）")) return;
+  try {
+    const status = await request("/translate/models/delete", {});
+    renderOnnxModelStatus(status);
+    $("notice").textContent = "已清理用户下载的模型。";
+  } catch (err) {
+    $("notice").textContent = err.message;
+  }
+};
 
 async function loadTranslateConfig() {
   try {
     const cfg = await request("/translate/config");
     translateEnabled = !!cfg.enabled;
     if (me?.admin) {
-      $("trEngine").value = cfg.engine || "ocr_mt";
-      $("trOcrLang").value = cfg.ocr_lang || "jpn+jpn_vert+eng";
+      const ocrEngine = cfg.ocr_engine || cfg.engine || "onnx";
+      $("trOcrEngine").value = ["onnx", "vision_llm", "manga_translator"].includes(ocrEngine)
+        ? ocrEngine
+        : "onnx";
+      $("trOnnxMode").value = cfg.onnx_mode || "auto";
+      $("trCharspotTier").value = cfg.charspot_tier || "auto";
+      $("trHfEndpoint").value = cfg.hf_endpoint || "";
       $("trMtProvider").value = cfg.mt_provider || "deeplx";
       $("trMtBase").value = cfg.mt_base || "";
       $("trMtAppId").value = cfg.mt_app_id || "";
@@ -2821,11 +3398,21 @@ async function loadTranslateConfig() {
       $("trKey").placeholder = cfg.has_llm_key ? "已保存密钥，留空保持不变" : "输入 API Key";
       $("trModel").value = cfg.model || "gpt-4o-mini";
       $("trLang").value = cfg.target_lang || "简体中文";
+      renderFontSelect(cfg.fonts || [], cfg.typeset_font || "");
       $("clearTrMtKey").hidden = !cfg.has_mt_key;
       $("clearTrKey").hidden = !cfg.has_llm_key;
+      const layerDesc =
+        ocrEngine === "manga_translator"
+          ? "manga-image-translator 外置服务"
+          : ocrEngine === "vision_llm"
+            ? `Vision LLM (${cfg.model || "未填模型"})`
+            : `ONNX (${cfg.onnx_status?.effective_charspot || "nano"}) → ${cfg.mt_provider || "deeplx"}`;
       $("trState").textContent = cfg.enabled
-        ? `当前状态：已启用（引擎：${cfg.engine}）`
-        : "当前状态：未启用（请补全当前引擎所需参数）";
+        ? `当前状态：已启用（${layerDesc}）`
+        : "当前状态：未启用（请补全当前翻译层所需参数）";
+      if (cfg.onnx_status) {
+        renderOnnxModelStatus(cfg.onnx_status);
+      }
       syncTranslateFields();
     }
   } catch (e) {
@@ -3474,8 +4061,10 @@ $("translateForm").onsubmit = async (e) => {
   e.preventDefault();
   try {
     await request("/translate/config", {
-      engine: $("trEngine").value,
-      ocr_lang: $("trOcrLang").value,
+      ocr_engine: $("trOcrEngine").value,
+      onnx_mode: $("trOnnxMode").value,
+      charspot_tier: $("trCharspotTier").value,
+      hf_endpoint: $("trHfEndpoint").value.trim(),
       mt_provider: $("trMtProvider").value,
       mt_base: $("trMtBase").value.trim(),
       mt_app_id: $("trMtAppId").value.trim(),
@@ -3485,6 +4074,7 @@ $("translateForm").onsubmit = async (e) => {
       api_key: $("trKey").value.trim(),
       model: $("trModel").value.trim(),
       target_lang: $("trLang").value.trim(),
+      typeset_font: $("trFontSelect").value,
     });
     await loadTranslateConfig();
     $("notice").textContent = "翻译设置已保存。";

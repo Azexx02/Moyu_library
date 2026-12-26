@@ -138,8 +138,13 @@ class Config:
     max_txt_bytes: int = 3 * 1024 * 1024
     max_archive_bytes: int = 256 * 1024 * 1024
     max_upload_bytes: int = 64 * 1024 * 1024
-    translate_engine: str = "ocr_mt"
-    translate_ocr_lang: str = "jpn+jpn_vert+eng"
+    translate_engine: str = "onnx"
+    translate_ocr_engine: str = "onnx"
+    translate_onnx_mode: str = "auto"
+    translate_charspot_tier: str = "auto"
+    translate_hf_endpoint: str = ""
+    builtin_models_dir: Path | None = None
+    builtin_fonts_dir: Path | None = None
     translate_mt_provider: str = "deeplx"
     translate_mt_base: str = ""
     translate_mt_key: str = ""
@@ -235,11 +240,27 @@ class Config:
                 src.get("MOYU_MAX_UPLOAD_BYTES"), 64 * 1024 * 1024
             ),
             translate_engine=(
-                src.get("MOYU_TRANSLATE_ENGINE", "ocr_mt").strip().lower() or "ocr_mt"
+                src.get("MOYU_TRANSLATE_ENGINE", "onnx").strip().lower() or "onnx"
             ),
-            translate_ocr_lang=(
-                src.get("MOYU_TRANSLATE_OCR_LANG", "jpn+jpn_vert+eng").strip()
-                or "jpn+jpn_vert+eng"
+            translate_ocr_engine=(
+                src.get("MOYU_TRANSLATE_OCR_ENGINE", "").strip().lower()
+            ),
+            translate_onnx_mode=(
+                src.get("MOYU_TRANSLATE_ONNX_MODE", "auto").strip().lower() or "auto"
+            ),
+            translate_charspot_tier=(
+                src.get("MOYU_TRANSLATE_CHARSPOT_TIER", "auto").strip().lower() or "auto"
+            ),
+            translate_hf_endpoint=src.get("MOYU_TRANSLATE_HF_ENDPOINT", "").strip(),
+            builtin_models_dir=(
+                Path(src["MOYU_BUILTIN_MODELS_DIR"].strip())
+                if src.get("MOYU_BUILTIN_MODELS_DIR", "").strip()
+                else None
+            ),
+            builtin_fonts_dir=(
+                Path(src["MOYU_BUILTIN_FONTS_DIR"].strip())
+                if src.get("MOYU_BUILTIN_FONTS_DIR", "").strip()
+                else None
             ),
             translate_mt_provider=(
                 src.get("MOYU_TRANSLATE_MT_PROVIDER", "deeplx").strip().lower()
