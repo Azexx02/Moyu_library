@@ -141,7 +141,28 @@ sudo /usr/bin/python3 deploy/systemd/install.py 192.168.1.10
 
 裸机安装默认同样监听 HTTP（`http://<IP>:8443`）。需要应用直接提供 HTTPS 时，在 `/etc/moyu/moyu.env` 中设置 `MOYU_TLS_ENABLED=true` 后重启服务（首次启动自动生成自签名证书），或置于反向代理之后。
 
-## 五、本地开发与测试
+## 五、手机客户端（Android · 墨屿阅读器）
+
+桌面端直接访问网页即可；`android/` 目录提供原生 **Kotlin + Jetpack Compose** 手机客户端，专为**手机本地离线阅读**与远程 MoyuWeb 书房访问设计：
+
+- **手机本地书房**：通过系统存储访问框架（SAF）添加本地目录或直接打开单文件，支持：
+  - 漫画目录、`CBZ / ZIP` 压缩包（自然排序、`ComicInfo.xml` / `info.json` 刮削、封面缓存）
+  - `PDF`（原生 `PdfRenderer`，双指缩放与反色护眼）
+  - `EPUB`（章节目录、字号与纸白/护眼/夜间主题）
+  - `TXT / Markdown`（UTF-8 / GB18030 / Shift_JIS 自动解码）
+  - 继续阅读栏、搜索、格式筛选、收藏、页内书签与本地阅读进度持久化
+- **漫画阅读体验**：右翻左 / 左翻右 / 条漫三种模式、双指缩放/双击放大、点击中央沉浸隐藏状态栏与工具栏、**音量键翻页**、亮度与暖色护眼调节、点击页码快速跳转。
+- **远程书房与离线缓存**：支持保存并一键切换多个 MoyuWeb NAS / 域名服务器（内嵌 WebView，支持文件上传与返回导航）；内置**离线缓存管理**（自动接管网页下载按钮，亦可从当前远程书库一键缓存原版 CBZ、已精译多语言版本或文档至手机本地离线阅读，与临时缩略图缓存分离管理）。
+- **构建方式**：
+  ```bash
+  cd android
+  ./gradlew assembleDebug    # Windows 使用 gradlew.bat assembleDebug
+  ```
+  产物位于 `android/app/build/outputs/apk/debug/app-debug.apk`。
+
+---
+
+## 六、本地开发与测试
 
 ```bash
 python3 -m venv .venv

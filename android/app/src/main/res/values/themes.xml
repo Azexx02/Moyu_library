@@ -1,0 +1,5 @@
+<resources>
+    <style name="Theme.MoyuReader" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F6F4ED</item>
+    </style>
+</resources>

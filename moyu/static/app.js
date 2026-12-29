@@ -1914,6 +1914,11 @@ function readDetail(n) {
 }
 
 $("resumeBook").onclick = $("bigCover").onclick = () => readDetail();
+if ($("downloadBookBtn")) {
+  $("downloadBookBtn").onclick = () => {
+    if (detail) location.href = "/download/book/" + detail[0] + "?format=cbz";
+  };
+}
 $("toList").onclick = () => history.back();
 $("expand").onclick = () => {
   $("galleryTitle").textContent = info(detail).title + " · " + detail[2] + " 页";
@@ -2856,6 +2861,31 @@ $("resetDisplay").onclick = () => {
   applyDisplaySettings();
 };
 
+function toggleReaderChrome(force) {
+  const el = $("reader");
+  if (!el) return;
+  const hide = typeof force === "boolean" ? force : !el.classList.contains("chromeHidden");
+  el.classList.toggle("chromeHidden", hide);
+}
+
+function promptJumpPage() {
+  if (!book) return;
+  const total = currentBookTotal();
+  if (!total) return;
+  const raw = prompt(`跳转到指定页码（1 - ${total}）：`, String(page));
+  if (raw === null) return;
+  const target = parseInt(raw.trim(), 10);
+  if (!Number.isFinite(target) || target < 1 || target > total) {
+    setTransStatus(`页码需在 1 - ${total} 之间`, 2500);
+    return;
+  }
+  show(target);
+}
+
+if ($("num")) $("num").onclick = promptJumpPage;
+if ($("shortcutsBtn")) $("shortcutsBtn").onclick = () => $("shortcutsDialog")?.showModal();
+if ($("closeShortcuts")) $("closeShortcuts").onclick = () => $("shortcutsDialog")?.close();
+
 function openBook(b, n, forceLang = null) {
   $("back").textContent = detail ? "‹ 详情" : "‹ 返回书库";
   if ($("toDetailBtn")) $("toDetailBtn").hidden = !!detail;
@@ -2876,6 +2906,7 @@ function openBook(b, n, forceLang = null) {
   $("title").textContent = info(b).title;
   $("range").max = currentBookTotal();
   $("reader").hidden = false;
+  $("reader").classList.remove("chromeHidden");
   $("readerPanel").hidden = true;
   $("displayBtn").classList.remove("active");
   document.body.style.overflow = "hidden";
@@ -2902,9 +2933,11 @@ function closeBook() {
   $("transPanel").hidden = true;
   book = null;
   $("reader").hidden = true;
+  $("reader").classList.remove("chromeHidden");
   document.body.style.overflow = "";
   $("pages").replaceChildren();
   if ($("variantEditDialog")?.open) $("variantEditDialog").close();
+  if ($("shortcutsDialog")?.open) $("shortcutsDialog").close();
   if (document.fullscreenElement) document.exitFullscreen();
   draw();
 }
@@ -3111,8 +3144,18 @@ let last = 0;
 const stage = $("stage");
 
 stage.onclick = (e) => {
-  if (opts.webtoon) return;
-  if (Date.now() - last > 350) side(e.clientX < innerWidth / 2 ? -1 : 1);
+  if (e.target.closest(".transBubble, .transPin")) return;
+  if (opts.webtoon) {
+    if (Date.now() - last > 300) toggleReaderChrome();
+    return;
+  }
+  if (Date.now() - last <= 350) return;
+  const ratio = e.clientX / (innerWidth || 1);
+  if (ratio >= 0.38 && ratio <= 0.62) {
+    toggleReaderChrome();
+  } else {
+    side(ratio < 0.5 ? -1 : 1);
+  }
 };
 stage.ontouchstart = (e) => {
   start = e.touches.length === 1 ? e.touches[0] : null;
@@ -3147,12 +3190,52 @@ document.onkeydown = (e) => {
     if (e.key === "Escape" && detail && !document.querySelector("dialog[open]")) history.back();
     return;
   }
-  if (e.key === "Escape" && !document.fullscreenElement) history.back();
-  if (
-    (e.key === "o" || e.key === "O") &&
-    !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)
-  ) {
+  const sd = $("shortcutsDialog");
+  const openDlg = document.querySelector("dialog[open]");
+  if (e.key === "Escape") {
+    if (openDlg) return;
+    if (!document.fullscreenElement) history.back();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+  if (e.key === "?") {
+    if (sd) {
+      e.preventDefault();
+      if (sd.open) sd.close();
+      else if (!openDlg) sd.showModal();
+    }
+    return;
+  }
+  if (openDlg) return;
+  const low = e.key.toLowerCase();
+  if (low === "o") {
     if (activeVariant) togglePeekOriginal();
+    return;
+  }
+  if (low === "g") {
+    e.preventDefault();
+    promptJumpPage();
+    return;
+  }
+  if (low === "h") {
+    e.preventDefault();
+    toggleReaderChrome();
+    return;
+  }
+  if (low === "f") {
+    e.preventDefault();
+    $("full").click();
+    return;
+  }
+  if (low === "b") {
+    e.preventDefault();
+    $("bookmarkBtn").click();
+    return;
+  }
+  if (low === "t") {
+    e.preventDefault();
+    if (!activeVariant) runTranslate(false);
     return;
   }
   if (["ArrowLeft", "ArrowRight", "PageDown", "PageUp", " "].includes(e.key)) {
@@ -4297,6 +4380,7 @@ function openSettingsModal(preferredTab = "") {
   $("whoRole").textContent = me.admin ? "管理员" : me.editor ? "可编辑" : "只读";
   $("whoAvatar").textContent = (me.name || "?").slice(0, 1).toUpperCase();
   $("adminarea").hidden = !me.admin;
+  if ($("selfRenameCard")) $("selfRenameCard").hidden = !me.admin;
   syncPrivateControls();
   syncLibFormFields();
   const nextTab = preferredTab || activeSettingsTab || "libs";
@@ -4363,12 +4447,70 @@ $("cancelReset").onclick = () => {
   $("notice").textContent = "";
 };
 
+let renameTargetUser = "";
+function openRenameDialog(targetName) {
+  renameTargetUser = targetName;
+  $("renameTargetLabel").textContent = `当前用户名：${targetName}${targetName === me?.name ? "（当前登录账号）" : ""}`;
+  $("renameNewName").value = targetName;
+  $("renameError").textContent = "";
+  $("renameUserDialog").showModal();
+  setTimeout(() => {
+    $("renameNewName").focus();
+    $("renameNewName").select();
+  }, 20);
+}
+if ($("selfRenameBtn")) $("selfRenameBtn").onclick = () => me && openRenameDialog(me.name);
+if ($("cancelRename")) $("cancelRename").onclick = () => $("renameUserDialog")?.close();
+if ($("renameUserForm")) {
+  $("renameUserForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const newName = $("renameNewName").value.trim();
+    if (!newName || newName === renameTargetUser) {
+      $("renameError").textContent = "请输入与当前不同的新用户名。";
+      return;
+    }
+    $("confirmRenameBtn").disabled = true;
+    $("renameError").textContent = "";
+    try {
+      const ok = await users({ action: "rename", name: renameTargetUser, new_name: newName });
+      if (ok) $("renameUserDialog").close();
+    } catch (err) {
+      $("renameError").textContent = err.message;
+    } finally {
+      $("confirmRenameBtn").disabled = false;
+    }
+  };
+}
+
 async function users(data) {
   try {
     const result = await request("/admin", data);
+    if (result.renamed && me && result.renamed.old === me.name) {
+      const oldN = result.renamed.old;
+      const newN = result.self_name || result.renamed.new;
+      try {
+        if (store["progress:" + oldN] != null && store["progress:" + newN] == null) {
+          store["progress:" + newN] = store["progress:" + oldN];
+        }
+        store.removeItem("progress:" + oldN);
+        if (store["lastLib:" + oldN] != null && store["lastLib:" + newN] == null) {
+          store["lastLib:" + newN] = store["lastLib:" + oldN];
+        }
+        store.removeItem("lastLib:" + oldN);
+      } catch {
+        // ignore storage errors
+      }
+      me.name = newN;
+      store.lastUser = newN;
+      $("who").textContent = newN;
+      $("whoAvatar").textContent = (newN || "?").slice(0, 1).toUpperCase();
+    } else if (result.self_name && me) {
+      me.name = result.self_name;
+    }
+
     $("people").replaceChildren();
     for (const u of result.users) {
-      if (u.name === me.name || u.name === "admin") continue;
+      const isSelf = u.name === me.name;
       const row = make("div", "userRow");
       const head = make("div", "userRowHead");
       const roleText = !u.active ? "已停用" : u.admin ? "管理员" : u.editor ? "可编辑" : "只读";
@@ -4376,21 +4518,32 @@ async function users(data) {
         make("strong", "", u.name),
         make("span", "metaPill" + (!u.active ? " warnPill" : u.admin ? " accentPill" : ""), roleText)
       );
+      if (isSelf) head.append(make("span", "metaPill accentPill", "当前账号"));
       if (u.local_roots) head.append(make("span", "metaPill", u.local_roots));
       row.append(head);
 
       const actWrap = make("div", "userRowActions");
-      const actions = [
-        ["editor", u.editor ? "改只读" : "允许编辑"],
-        ["roots", "目录权限"],
-        ["admin", u.admin ? "取消管理员" : "设管理员"],
-        ["active", u.active ? "停用" : "启用"],
-        ["reset", "重置密码"],
-        ["delete", "删除"],
-      ];
+      const actions = isSelf
+        ? [
+            ["rename", "改用户名"],
+            ["reset", "改密码"],
+          ]
+        : [
+            ["rename", "改用户名"],
+            ["reset", "改密码"],
+            ["editor", u.editor ? "改只读" : "允许编辑"],
+            ["roots", "目录权限"],
+            ["admin", u.admin ? "取消管理员" : "设管理员"],
+            ["active", u.active ? "停用" : "启用"],
+            ["delete", "删除"],
+          ];
       for (const [action, label] of actions) {
         const b = make("button", action === "delete" ? "dangerBtn" : "", label);
         b.onclick = () => {
+          if (action === "rename") {
+            openRenameDialog(u.name);
+            return;
+          }
           if (action === "roots") {
             const next = prompt(
               `设置 ${u.name} 可访问的本地目录（必须在 MOYU_LOCAL_ROOTS 范围内；留空则遵循 MOYU_DEFAULT_USER_LOCAL_ROOTS，默认 none 禁止访问；填 * 共享全部；支持 名称=路径 逗号分隔）：`,
@@ -4409,8 +4562,10 @@ async function users(data) {
             $("cancelReset").hidden = false;
             $("initial").focus();
             $("newuser").dataset.reset = "1";
-            $("userSubmit").textContent = "确认重置密码";
-            $("notice").textContent = "重置会清除此用户保存的远程密码。";
+            $("userSubmit").textContent = isSelf ? "确认修改密码" : "确认重置密码";
+            $("notice").textContent = isSelf
+              ? "修改当前账号的登录密码（会保留已保存的远程连接密码）。"
+              : "重置会清除此用户保存的远程密码。";
             return;
           }
           const msg =
@@ -4425,14 +4580,23 @@ async function users(data) {
       $("people").append(row);
     }
     if (data.action) {
-      $("notice").textContent = "账号设置已更新。";
+      $("notice").textContent =
+        data.action === "rename"
+          ? `用户名已修改为「${result.renamed?.new || data.new_name}」。`
+          : "账号设置已更新。";
       resetForm();
-      if (data.action === "create" || data.action === "delete") {
+      if (["create", "delete", "rename"].includes(data.action)) {
         loadLibrariesPanel();
       }
     }
+    return true;
   } catch (e) {
-    $("notice").textContent = e.message;
+    if (data.action === "rename" && $("renameUserDialog")?.open) {
+      $("renameError").textContent = e.message;
+    } else {
+      $("notice").textContent = e.message;
+    }
+    return false;
   }
 }
 

@@ -123,7 +123,7 @@ def ensure_admin(config: Config) -> str | None:
     db = Database(config.state_dir)
     try:
         accounts = AccountService(db, config)
-        if accounts.get_user("admin"):
+        if accounts.has_any_admin():
             logger.info("Existing admin account found in database; keeping stored credentials.")
             return None
 

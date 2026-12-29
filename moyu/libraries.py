@@ -287,23 +287,29 @@ class LibrarySourceService:
 
     def _admin_home_path(self, user_row: Any) -> Path | None:
         _env_roots, env_labels = resolve_user_local_roots(user_row, self.config)
+        primary_admin = self.db.get_setting("primary_admin", "admin")
         if (
             user_row["admin"]
-            and user_row["name"] == "admin"
+            and user_row["name"] == primary_admin
             and len(env_labels) == 1
             and env_labels[0][0] == str(env_labels[0][1])
         ):
-            return env_labels[0][1] / "admin" / "default"
+            user_default = env_labels[0][1] / user_row["name"] / "default"
+            legacy_default = env_labels[0][1] / "admin" / "default"
+            if user_default.exists() or not legacy_default.exists():
+                return user_default
+            return legacy_default
         return None
 
     def _materialize_admin_home(self, user_row: Any) -> int:
         admin_home = self._admin_home_path(user_row)
         if admin_home is None:
             raise ValueError("书库不存在或无访问权限。")
+        username = user_row["name"]
         norm_path = str(admin_home)
         existing = self.db.execute(
-            "SELECT id FROM libraries WHERE owner = 'admin' AND is_private = 0 AND path = ?",
-            (norm_path,),
+            "SELECT id FROM libraries WHERE owner = ? AND is_private = 0 AND path = ?",
+            (username, norm_path),
         ).fetchone()
         if existing:
             return int(existing["id"])
@@ -313,8 +319,8 @@ class LibrarySourceService:
                 "INSERT INTO libraries("
                 "name, protocol, path, login, pw, pw_scope, owner, allowed_users, "
                 "is_private, created_by, stamp"
-                ") VALUES('默认书库', 'local', ?, '', NULL, '', 'admin', '', 0, 'admin', ?)",
-                (norm_path, now),
+                ") VALUES('默认书库', 'local', ?, '', NULL, '', ?, '', 0, ?, ?)",
+                (norm_path, username, username, now),
             )
             lib_id = int(cur.lastrowid)
             self.db.execute(
@@ -944,7 +950,10 @@ class LibrarySourceService:
             self.db.execute("DELETE FROM libraries WHERE id = ?", (lib_id,))
 
     def create_default_home_for_user(
-        self, username: str, custom_path: str | None = None
+        self,
+        username: str,
+        custom_path: str | None = None,
+        created_by: str = "admin",
     ) -> dict[str, Any] | None:
         """Create and bind a default local ``默认书库`` directory (``<root>/<user>/default``)."""
         if not self.config.local_roots:
@@ -970,8 +979,8 @@ class LibrarySourceService:
                 "INSERT INTO libraries("
                 "name, protocol, path, login, pw, pw_scope, owner, allowed_users, "
                 "is_private, created_by, stamp"
-                ") VALUES(?, 'local', ?, '', NULL, '', ?, '', 0, 'admin', ?)",
-                ("默认书库", str(target), username, now),
+                ") VALUES(?, 'local', ?, '', NULL, '', ?, '', 0, ?, ?)",
+                ("默认书库", str(target), username, created_by, now),
             )
             lib_id = int(cur.lastrowid)
             self.db.execute(

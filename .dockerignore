@@ -13,6 +13,7 @@ data
 wheels
 tests
 deploy
+android
 scripts/*
 !scripts/prefetch_onnx_models.py
 library

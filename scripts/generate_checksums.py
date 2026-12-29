@@ -6,15 +6,18 @@ import hashlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXCLUDE_DIRS = {".git", "__pycache__", ".venv", "venv", ".pytest_cache", ".ruff_cache", "state", "data"}
-EXCLUDE_FILES = {"SHA256SUMS", ".env", ".DS_Store", "Thumbs.db"}
+EXCLUDE_DIRS = {".git", "__pycache__", ".venv", "venv", ".pytest_cache", ".ruff_cache", "build", "dist", ".gradle"}
+EXCLUDE_ROOT_DIRS = {"state", "data", "library"}
+EXCLUDE_FILES = {"SHA256SUMS", ".env", ".DS_Store", "Thumbs.db", "local.properties"}
 
 
 def should_include(path: Path) -> bool:
     rel = path.relative_to(ROOT)
+    if rel.parts and rel.parts[0] in EXCLUDE_ROOT_DIRS:
+        return False
     if any(part in EXCLUDE_DIRS for part in rel.parts):
         return False
-    if path.name in EXCLUDE_FILES or path.suffix in (".pyc", ".pyo", ".sqlite3", ".pem"):
+    if path.name in EXCLUDE_FILES or path.suffix in (".pyc", ".pyo", ".sqlite3", ".pem", ".apk", ".dex"):
         return False
     return path.is_file()
 

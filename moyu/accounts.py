@@ -74,11 +74,16 @@ class AccountService:
     """Manages site accounts, sessions, password changes, and NAS credential history."""
 
     def __init__(
-        self, db: Database, config: Config, library_sources: Any = None
+        self,
+        db: Database,
+        config: Config,
+        library_sources: Any = None,
+        variants: Any = None,
     ) -> None:
         self.db = db
         self.config = config
         self.library_sources = library_sources
+        self.variants = variants
         self.logins: dict[str, dict[str, Any]] = {}
         self.auth_limit = asyncio.Semaphore(2)
         self.tries: dict[str, list[float]] = collections.defaultdict(list)
@@ -182,6 +187,16 @@ class AccountService:
         self.db.commit()
         self._invalidate_user_cache(name)
 
+    def has_any_admin(self) -> bool:
+        row = self.db.execute("SELECT 1 FROM users WHERE admin = 1 LIMIT 1").fetchone()
+        return row is not None
+
+    def count_active_admins(self) -> int:
+        row = self.db.execute(
+            "SELECT COUNT(*) FROM users WHERE admin = 1 AND active = 1"
+        ).fetchone()
+        return int(row[0]) if row else 0
+
     def get_user(self, name: str) -> Any:
         return self.db.execute("SELECT * FROM users WHERE name = ?", (name,)).fetchone()
 
@@ -190,7 +205,7 @@ class AccountService:
 
         Returns True if a new admin user was created.
         """
-        if self.get_user("admin"):
+        if self.has_any_admin():
             return False
 
         pw = password_env.strip() if password_env else ""
@@ -339,6 +354,89 @@ class AccountService:
             )
         self._invalidate_user_cache(name)
 
+    def rename_user(
+        self,
+        old_name: str,
+        new_name: str,
+        acting_session: dict[str, Any] | None = None,
+    ) -> None:
+        """Atomically rename *old_name* to *new_name* across DB tables, variants, and sessions."""
+        old_clean = str(old_name or "").strip()
+        new_clean = str(new_name or "").strip()
+        if not re.fullmatch(r"[\w.-]{1,40}", new_clean) or new_clean in (".", ".."):
+            raise ValueError("新用户名需为 1–40 位字母、数字、下划线、点或连字符。")
+        if old_clean == new_clean:
+            raise ValueError("新用户名与当前用户名相同。")
+        if not self.get_user(old_clean):
+            raise ValueError("原用户不存在。")
+        if self.get_user(new_clean):
+            raise ValueError("目标用户名已存在。")
+        if self.variants is not None and self.variants.has_active_jobs_for_user(old_clean):
+            raise ValueError("该用户有正在进行的后台翻译/嵌字任务，请先暂停后再修改用户名。")
+
+        old_scope = f"user:{old_clean}"
+        new_scope = f"user:{new_clean}"
+        with self.db._lock, self.db.conn:
+            self.db.conn.execute(
+                "UPDATE users SET name = ? WHERE name = ?", (new_clean, old_clean)
+            )
+            for table, col in (
+                ("history", "owner"),
+                ("shelves", "owner"),
+                ("catalog", "owner"),
+                ("bookmarks", "owner"),
+                ("progress", "owner"),
+                ("private_items", "owner"),
+                ("libraries", "owner"),
+                ("libraries", "created_by"),
+            ):
+                self.db.conn.execute(
+                    f"UPDATE {table} SET {col} = ? WHERE {col} = ?",
+                    (new_clean, old_clean),
+                )
+            lib_rows = self.db.conn.execute(
+                "SELECT id, allowed_users FROM libraries "
+                "WHERE allowed_users IS NOT NULL AND allowed_users != '' AND allowed_users != '*'"
+            ).fetchall()
+            for r in lib_rows:
+                tokens = [t.strip() for t in str(r["allowed_users"]).split(",") if t.strip()]
+                if old_clean in tokens:
+                    updated_tokens: list[str] = []
+                    for tok in tokens:
+                        mapped = new_clean if tok == old_clean else tok
+                        if mapped not in updated_tokens:
+                            updated_tokens.append(mapped)
+                    self.db.conn.execute(
+                        "UPDATE libraries SET allowed_users = ? WHERE id = ?",
+                        (",".join(updated_tokens), r["id"]),
+                    )
+            self.db.conn.execute(
+                "UPDATE book_variants SET scope = ? WHERE scope = ?",
+                (new_scope, old_scope),
+            )
+            row_pa = self.db.conn.execute(
+                "SELECT value FROM settings WHERE key = 'primary_admin'"
+            ).fetchone()
+            current_pa = row_pa[0] if row_pa and row_pa[0] else "admin"
+            if current_pa == old_clean:
+                self.db.conn.execute(
+                    "INSERT OR REPLACE INTO settings(key, value) VALUES('primary_admin', ?)",
+                    (new_clean,),
+                )
+
+        if self.variants is not None:
+            self.variants.rename_user_scope(old_clean, new_clean)
+
+        self._invalidate_user_cache(old_clean)
+        self._invalidate_user_cache(new_clean)
+        for tok, active in list(self.logins.items()):
+            if active["name"] != old_clean:
+                continue
+            if acting_session is not None and active is acting_session:
+                active["name"] = new_clean
+            else:
+                self.revoke_session(tok)
+
     def user_info_response(self, session: dict[str, Any]) -> web.Response:
         from moyu.libraries import effective_user_local_roots
 
@@ -421,6 +519,7 @@ class AccountService:
             self.db.add_audit(name, client_ip, "signin_failed")
             return fail("账号或密码错误，或账号已停用。", 403)
 
+        session_dek: bytes | None = None
         if private_ok and priv_key_derived is not None:
             private_mode = True
             private_key: Fernet | None = priv_key_derived
@@ -428,13 +527,14 @@ class AccountService:
             if user["normal_key_by_priv"]:
                 try:
                     dek = priv_key_derived.decrypt(user["normal_key_by_priv"])
+                    session_dek = dek
                     session_key = Fernet(dek)
                 except InvalidToken:
                     session_key = None
         else:
             private_mode = False
             private_key = None
-            _, session_key = await asyncio.to_thread(
+            session_dek, session_key = await asyncio.to_thread(
                 self._ensure_normal_dek, user, pw_key
             )
 
@@ -445,6 +545,7 @@ class AccountService:
         session: dict[str, Any] = {
             "id": secrets.token_hex(8),
             "name": user["name"],
+            "dek": session_dek,
             "key": session_key,
             "private_key": private_key,
             "private_mode": private_mode,
@@ -551,6 +652,7 @@ class AccountService:
                 )
             self._invalidate_user_cache(owner)
 
+            session["dek"] = dek
             session["key"] = dek_fernet
             for tok, active in list(self.logins.items()):
                 if active["name"] == owner and active is not session:
@@ -561,26 +663,39 @@ class AccountService:
         if not request["u"]["admin"]:
             return fail("需要管理员权限。", 403)
 
+        renamed_info: dict[str, str] | None = None
         action = payload.get("action")
         if action is not None and action != "":
             if not isinstance(action, str):
                 return fail("无效的操作类型。", 400)
             raw_name = payload.get("name")
             if not isinstance(raw_name, str):
-                return fail("请使用有效的普通账号名。", 400)
+                return fail("请使用有效的账号名。", 400)
             name = raw_name.strip()
-            if (
-                name == owner
-                or name == "admin"
-                or not re.fullmatch(r"[\w.-]{1,40}", name)
-            ):
-                return fail("请使用有效的普通账号名。")
+            if not re.fullmatch(r"[\w.-]{1,40}", name) or name in (".", ".."):
+                return fail("请使用有效的账号名。")
 
-            if action in ("create", "reset"):
+            if action == "rename":
+                raw_new = payload.get("new_name")
+                if not isinstance(raw_new, str):
+                    return fail("请输入有效的新用户名。", 400)
+                new_name = raw_new.strip()
+                try:
+                    self.rename_user(name, new_name, acting_session=session)
+                except ValueError as exc:
+                    return fail(str(exc), 400)
+                owner = session["name"]
+                renamed_info = {"old": name, "new": new_name}
+                self.db.add_audit(
+                    owner,
+                    request.get("client_ip", ""),
+                    "admin_rename",
+                    f"{name} -> {new_name}",
+                )
+            elif action == "create":
                 pw = payload.get("pw")
                 if not isinstance(pw, str) or not 1 <= len(pw) <= 256:
                     return fail("密码需为 1 至 256 个字符。")
-            if action == "create":
                 if self.get_user(name):
                     return fail("账号已存在。")
                 raw_roots = str(payload.get("local_roots", "")).strip()
@@ -592,7 +707,9 @@ class AccountService:
 
                     try:
                         validate_library_local_path(
-                            raw_home_path, self.config.local_roots, allow_missing=True
+                            raw_home_path,
+                            self.config.local_roots,
+                            allow_missing=True,
                         )
                     except ValueError as exc:
                         return fail(str(exc), 400)
@@ -618,28 +735,46 @@ class AccountService:
                 self._invalidate_user_cache(name)
                 if raw_home_path and self.library_sources is not None:
                     self.library_sources.create_default_home_for_user(
-                        name, custom_path=raw_home_path
+                        name, custom_path=raw_home_path, created_by=owner
                     )
                 elif payload.get("auto_home") and self.library_sources is not None:
-                    self.library_sources.create_default_home_for_user(name)
-            elif action in ("active", "editor", "admin", "reset", "delete", "roots"):
-                if not self.get_user(name):
-                    return fail("用户不存在。")
-                if action == "roots":
-                    raw_roots = str(payload.get("local_roots", "")).strip()
-                    if len(raw_roots) > 500 or "\x00" in raw_roots:
-                        return fail("本地目录权限配置过长或无效。")
-                    self.db.execute(
-                        "UPDATE users SET local_roots = ? WHERE name = ?",
-                        (raw_roots, name),
+                    self.library_sources.create_default_home_for_user(
+                        name, created_by=owner
                     )
-                    self.db.commit()
-                elif action == "reset":
-                    salt = os.urandom(16)
+                self.db.add_audit(owner, request.get("client_ip", ""), "admin_create", name)
+            elif action == "reset":
+                target = self.get_user(name)
+                if not target:
+                    return fail("用户不存在。")
+                pw = payload.get("pw")
+                if not isinstance(pw, str) or not 1 <= len(pw) <= 256:
+                    return fail("密码需为 1 至 256 个字符。")
+                if target["private_salt"] and target["private_verifier"]:
                     async with self.auth_limit:
-                        verifier, pw_key = await asyncio.to_thread(
-                            derive_credentials, payload["pw"], salt
+                        chk_priv, _ = await asyncio.to_thread(
+                            derive_credentials, pw, target["private_salt"]
                         )
+                    if hmac.compare_digest(chk_priv, target["private_verifier"]):
+                        return fail("普通密码不能与独立空间密码相同。")
+                salt = os.urandom(16)
+                async with self.auth_limit:
+                    verifier, pw_key = await asyncio.to_thread(
+                        derive_credentials, pw, salt
+                    )
+                if name == owner and isinstance(session.get("dek"), (bytes, bytearray)):
+                    existing_dek = bytes(session["dek"])
+                    with self.db.conn:
+                        self.db.execute(
+                            "UPDATE users SET salt = ?, verifier = ?, normal_key_by_pw = ? "
+                            "WHERE name = ?",
+                            (salt, verifier, pw_key.encrypt(existing_dek), name),
+                        )
+                    session["key"] = Fernet(existing_dek)
+                    self._invalidate_user_cache(name)
+                    for tok, active in list(self.logins.items()):
+                        if active["name"] == name and active is not session:
+                            self.revoke_session(tok)
+                else:
                     dek = Fernet.generate_key()
                     with self.db.conn:
                         self.db.execute(
@@ -665,6 +800,42 @@ class AccountService:
                             ") AND pw_scope = 'normal'",
                             (name,),
                         )
+                    if name == owner:
+                        session["dek"] = dek
+                        session["key"] = Fernet(dek)
+                        for tok, active in list(self.logins.items()):
+                            if active["name"] == name and active is not session:
+                                self.revoke_session(tok)
+                    else:
+                        for tok, active in list(self.logins.items()):
+                            if active["name"] == name:
+                                self.revoke_session(tok)
+                    self._invalidate_user_cache(name)
+                self.db.add_audit(owner, request.get("client_ip", ""), "admin_reset", name)
+            elif action in ("active", "editor", "admin", "delete", "roots"):
+                target = self.get_user(name)
+                if not target:
+                    return fail("用户不存在。")
+                if action in ("active", "admin", "delete") and name == owner:
+                    return fail("不能对自己执行此操作，以免锁死管理员账号。", 400)
+                if (
+                    target["admin"]
+                    and (
+                        action in ("delete", "admin")
+                        or (action == "active" and target["active"])
+                    )
+                    and self.count_active_admins() <= 1
+                ):
+                    return fail("系统至少需要保留一个启用的管理员账号。", 400)
+                if action == "roots":
+                    raw_roots = str(payload.get("local_roots", "")).strip()
+                    if len(raw_roots) > 500 or "\x00" in raw_roots:
+                        return fail("本地目录权限配置过长或无效。")
+                    self.db.execute(
+                        "UPDATE users SET local_roots = ? WHERE name = ?",
+                        (raw_roots, name),
+                    )
+                    self.db.commit()
                 elif action == "delete":
                     with self.db.conn:
                         self.db.execute(
@@ -690,15 +861,21 @@ class AccountService:
                 for tok, active in list(self.logins.items()):
                     if active["name"] == name:
                         self.revoke_session(tok)
+                self.db.add_audit(owner, request.get("client_ip", ""), f"admin_{action}", name)
             else:
                 return fail("未知的操作类型。", 400)
-            self.db.add_audit(owner, request.get("client_ip", ""), f"admin_{action}", name)
 
         users = self.db.execute(
             "SELECT name, admin, editor, active, COALESCE(local_roots, '') AS local_roots "
             "FROM users ORDER BY admin DESC, name"
         )
-        return web.json_response({"users": [dict(row) for row in users]})
+        res_body: dict[str, Any] = {
+            "users": [dict(row) for row in users],
+            "self_name": session["name"],
+        }
+        if renamed_info is not None:
+            res_body["renamed"] = renamed_info
+        return web.json_response(res_body)
 
     async def handle_sessions(self, request: web.Request) -> web.Response:
         current = request["a"]

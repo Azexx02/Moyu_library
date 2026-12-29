@@ -146,6 +146,39 @@ class BookVariantService:
             )
             self.db.commit()
 
+    def _scope_dir(self, scope: str) -> Path:
+        return self.root_dir / _scope_dir_name(scope)
+
+    def has_active_jobs_for_user(self, username: str) -> bool:
+        """Return True if *username* has queued or running background variant jobs."""
+        user_scope = f"user:{username}"
+        if any(scope == user_scope for scope, _book, _lang in self._queue):
+            return True
+        with self.db._lock:
+            row = self.db.execute(
+                "SELECT 1 FROM book_variants WHERE scope = ? AND status IN ('running', 'queued') LIMIT 1",
+                (user_scope,),
+            ).fetchone()
+        return row is not None
+
+    def rename_user_scope(self, old_name: str, new_name: str) -> None:
+        """Rename a user's sidecar variant directory on disk when renaming an account."""
+        old_dir = self._scope_dir(f"user:{old_name}")
+        new_dir = self._scope_dir(f"user:{new_name}")
+        if not old_dir.exists() or old_dir == new_dir:
+            return
+        if new_dir.exists():
+            # Merge non-conflicting book directories; raise if a conflict exists
+            for child in old_dir.iterdir():
+                dest = new_dir / child.name
+                if dest.exists():
+                    raise ValueError("目标用户侧车目录已存在冲突。")
+            for child in list(old_dir.iterdir()):
+                shutil.move(str(child), str(new_dir / child.name))
+            shutil.rmtree(old_dir, ignore_errors=True)
+            return
+        shutil.move(str(old_dir), str(new_dir))
+
     def _variant_dir(self, scope: str, book_key: str, lang_slug: str) -> Path:
         if not _valid_book_key(book_key) or not re.fullmatch(r"[a-z0-9-]{2,24}", lang_slug):
             raise ValueError("无效的书目或语言标识。")

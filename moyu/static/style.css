@@ -2065,8 +2065,20 @@ body:has(dialog[open]) {
 }
 
 #reader > nav:first-of-type {
+  position: relative;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   justify-content: space-between;
   gap: 10px;
+}
+
+#reader > nav:last-of-type {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .readerNavTop {
@@ -2075,6 +2087,13 @@ body:has(dialog[open]) {
   gap: 8px;
   min-width: 0;
   flex: 1 1 auto;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.readerNavTop::-webkit-scrollbar {
+  display: none;
 }
 
 .readerNavTools {
@@ -2104,11 +2123,20 @@ body:has(dialog[open]) {
 }
 
 #reader > nav strong {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   text-overflow: ellipsis;
   overflow: hidden;
   white-space: nowrap;
+}
+
+#reader.chromeHidden > nav,
+#reader.chromeHidden #readerPanel {
+  display: none;
+}
+
+#reader.chromeHidden #pages .pageWrap img {
+  max-height: 100dvh;
 }
 
 #readerBody {
@@ -2131,6 +2159,11 @@ body:has(dialog[open]) {
   color: #f6b69d;
   white-space: nowrap;
   padding: 0 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 #transPanel {
@@ -2214,9 +2247,33 @@ body:has(dialog[open]) {
     gap: 6px;
     padding: 8px 10px;
   }
+  #reader > nav:first-of-type #transStatus {
+    position: absolute;
+    left: 50%;
+    top: calc(100% + 6px);
+    transform: translateX(-50%);
+    z-index: 20;
+    pointer-events: none;
+    max-width: calc(100vw - 24px);
+    padding: 4px 12px;
+    border-radius: 999px;
+    background: rgba(25, 27, 30, 0.92);
+    border: 1px solid #434649;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+  }
+  #reader > nav strong {
+    display: block;
+    flex: 1 1 0;
+    min-width: 0;
+    font-size: 13px;
+  }
   .readerNavTop {
     width: 100%;
-    gap: 6px;
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 5px;
   }
   .readerNavTop button {
     padding: 6px 10px;
@@ -2224,10 +2281,11 @@ body:has(dialog[open]) {
   }
   .readerNavTools {
     width: 100%;
+    max-width: 100%;
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
-    gap: 6px;
+    gap: 5px;
     padding-bottom: 2px;
   }
   .readerNavTools button {
@@ -2242,6 +2300,23 @@ body:has(dialog[open]) {
     height: 32dvh;
     border-left: 0;
     border-top: 1px solid #33373d;
+  }
+}
+
+@media (max-width: 600px) {
+  #reader > nav:first-of-type {
+    padding: 6px 8px;
+    gap: 5px;
+  }
+  .readerNavTop button,
+  .readerNavTools button {
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+  #readerLangSelect {
+    max-width: 96px;
+    flex: 0 1 auto;
+    min-width: 0;
   }
 }
 
@@ -2391,6 +2466,32 @@ body:has(dialog[open]) {
 #num {
   white-space: nowrap;
   font-size: 13px;
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+}
+
+#num:hover {
+  background: #2a2d33;
+  border-color: #434649;
+}
+
+.shortcutList {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px 14px;
+  margin: 12px 0;
+  align-items: center;
+}
+
+.shortcutList kbd {
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--sub);
+  font: 600 12px ui-monospace, monospace;
+  text-align: center;
 }
 
 /* Document viewer */

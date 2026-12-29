@@ -212,6 +212,7 @@
           <p id="intro"></p>
           <div class="detailActions">
             <button class="primary" id="resumeBook">开始阅读</button>
+            <button type="button" id="downloadBookBtn" class="favBtn" title="打包下载原版 CBZ 供离线阅读">↓ 下载 CBZ</button>
             <button type="button" id="favDetailBtn" class="favBtn" aria-label="收藏">☆ 收藏</button>
             <button type="button" id="privDetailBtn" class="favBtn" hidden>移入独立空间</button>
           </div>
@@ -418,6 +419,7 @@
         </select>
       </label>
       <button type="button" id="resetDisplay">恢复默认</button>
+      <button type="button" id="shortcutsBtn">快捷键 (?)</button>
     </div>
     <div id="readerBody">
       <div id="stage"><div id="pages"></div></div>
@@ -432,10 +434,43 @@
     <nav>
       <button id="prev">上一页</button>
       <input type="range" id="range" min="1">
-      <output id="num"></output>
+      <output id="num" title="点击输入页码跳转（快捷键 G）"></output>
       <button id="next">下一页</button>
     </nav>
   </section>
+
+  <dialog id="shortcutsDialog">
+    <div class="bar">
+      <h2>阅读快捷键</h2>
+      <button type="button" id="closeShortcuts">关闭</button>
+    </div>
+    <div class="shortcutList">
+      <kbd>← / → / Space</kbd><span>翻页（支持右翻左 / 左翻右）</span>
+      <kbd>G</kbd><span>输入页码快速跳转（或点击底部页码）</span>
+      <kbd>H</kbd><span>隐藏 / 显示顶部和底部工具栏（也可轻点页面中央）</span>
+      <kbd>F</kbd><span>切换全屏阅读</span>
+      <kbd>B</kbd><span>添加 / 取消当前页书签</span>
+      <kbd>T</kbd><span>翻译当前页</span>
+      <kbd>O</kbd><span>精译版下临时查看原页</span>
+      <kbd>?</kbd><span>显示 / 关闭此快捷键帮助</span>
+      <kbd>Esc</kbd><span>退出全屏或返回上一级</span>
+    </div>
+  </dialog>
+
+  <dialog id="renameUserDialog">
+    <form id="renameUserForm">
+      <h2>修改用户名</h2>
+      <small id="renameTargetLabel" class="metaHint"></small>
+      <label>新用户名（1–40 位字母、数字、下划线、点或连字符）
+        <input id="renameNewName" required maxlength="40" autocomplete="off" spellcheck="false" placeholder="输入新的用户名">
+      </label>
+      <p class="warn" id="renameError"></p>
+      <div class="bar formActions">
+        <button type="button" id="cancelRename">取消</button>
+        <button type="submit" id="confirmRenameBtn" class="primary">确认修改</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="bookmarksDialog">
     <div class="bar">
@@ -588,6 +623,15 @@
           </section>
 
           <section class="tabPanel" data-panel="account" hidden>
+            <div class="settingsCard" id="selfRenameCard" hidden>
+              <div class="cardTitleRow">
+                <div>
+                  <h3>修改当前用户名</h3>
+                  <small>管理员可在此修改自己的登录用户名，现有书库、书架、进度与翻译记录将自动迁移。</small>
+                </div>
+                <button type="button" id="selfRenameBtn">改用户名</button>
+              </div>
+            </div>
             <div class="settingsCard">
               <form id="change">
                 <div class="cardTitleRow">

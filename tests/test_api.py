@@ -1892,6 +1892,231 @@ class TestMoyuAPI(unittest.IsolatedAsyncioTestCase):
             status=400,
         )
 
+    async def test_admin_rename_and_password_self_and_others(self) -> None:
+        from moyu.server import ACCOUNTS_KEY, CONFIG_KEY, DB_KEY, VARIANTS_KEY
+
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+
+        # Create a regular user and a second admin
+        bob_dir = self.local_root / "bob_rename"
+        bob_dir.mkdir(parents=True)
+        await self._api(
+            "/admin",
+            {
+                "action": "create",
+                "name": "bob",
+                "pw": "bob-old-pw",
+                "editor": True,
+                "home_path": str(bob_dir),
+            },
+        )
+        # Seed a shared library with allowed_users containing bob
+        shared_dir = self.local_root / "shared_rename"
+        shared_dir.mkdir(parents=True)
+        await self._api(
+            "/libraries",
+            {
+                "name": "SharedR",
+                "protocol": "local",
+                "path": str(shared_dir),
+                "allowed_users": "bob, charlie",
+            },
+        )
+        # Seed user-owned rows & variant sidecar dir for bob
+        db = self.app[DB_KEY]
+        variants = self.app[VARIANTS_KEY]
+        old_vdir = variants._scope_dir("user:bob") / "book1" / "zh-hans"
+        old_vdir.mkdir(parents=True)
+        (old_vdir / "0001.webp").write_bytes(b"RIFF\x00\x00\x00\x00WEBP")
+        with db._lock, db.conn:
+            db.conn.execute(
+                "INSERT INTO shelves(owner, name, is_private) VALUES('bob', 'FavShelf', 0)"
+            )
+            db.conn.execute(
+                "INSERT INTO catalog(owner, book, shelf, author, intro, tags) "
+                "VALUES('bob', 'book1', 'FavShelf', 'Author', 'Intro', '[]')"
+            )
+            db.conn.execute(
+                "INSERT INTO progress(owner, item, page, stamp, is_private) "
+                "VALUES('bob', 'book1', 5, 1.0, 0)"
+            )
+            db.conn.execute(
+                "INSERT INTO bookmarks(owner, book, page, note, stamp, is_private) "
+                "VALUES('bob', 'book1', 5, 'note', 1.0, 0)"
+            )
+            db.conn.execute(
+                "INSERT INTO book_variants(scope, book, lang, lang_slug, status, total_pages, done_pages) "
+                "VALUES('user:bob', 'book1', '简体中文', 'zh-hans', 'done', 1, 1)"
+            )
+
+        # Sign in bob in a second session to verify revocation on rename
+        bob_sess_count_before = len(
+            [s for s in self.app[ACCOUNTS_KEY].logins.values() if s["name"] == "bob"]
+        )
+        self.assertEqual(bob_sess_count_before, 0)
+
+        # Admin renames bob -> robert
+        ren_other = await self._api(
+            "/admin", {"action": "rename", "name": "bob", "new_name": "robert"}
+        )
+        self.assertEqual(ren_other["renamed"], {"old": "bob", "new": "robert"})
+        self.assertEqual(ren_other["self_name"], "admin")
+        self.assertIsNone(db.execute("SELECT 1 FROM users WHERE name='bob'").fetchone())
+        self.assertIsNotNone(db.execute("SELECT 1 FROM users WHERE name='robert'").fetchone())
+        self.assertEqual(
+            db.execute("SELECT owner FROM shelves WHERE name='FavShelf'").fetchone()["owner"],
+            "robert",
+        )
+        self.assertEqual(
+            db.execute("SELECT owner FROM catalog WHERE book='book1'").fetchone()["owner"],
+            "robert",
+        )
+        self.assertEqual(
+            db.execute("SELECT owner FROM progress WHERE item='book1'").fetchone()["owner"],
+            "robert",
+        )
+        self.assertEqual(
+            db.execute("SELECT owner FROM bookmarks WHERE book='book1'").fetchone()["owner"],
+            "robert",
+        )
+        self.assertEqual(
+            db.execute("SELECT owner FROM libraries WHERE path=?", (str(bob_dir),)).fetchone()["owner"],
+            "robert",
+        )
+        allowed = db.execute(
+            "SELECT allowed_users FROM libraries WHERE name='SharedR'"
+        ).fetchone()["allowed_users"]
+        self.assertEqual(allowed, "robert,charlie")
+        self.assertEqual(
+            db.execute("SELECT scope FROM book_variants WHERE book='book1'").fetchone()["scope"],
+            "user:robert",
+        )
+        new_vdir = variants._scope_dir("user:robert") / "book1" / "zh-hans" / "0001.webp"
+        self.assertTrue(new_vdir.is_file())
+        self.assertFalse(old_vdir.exists())
+
+        # Admin resets robert's password (including another admin later)
+        await self._api(
+            "/admin", {"action": "reset", "name": "robert", "pw": "robert-new-pw"}
+        )
+        await self._api("/admin", {"action": "admin", "name": "robert"})
+
+        # Admin changes self password via /admin reset while preserving saved NAS password & session
+        self.app[ACCOUNTS_KEY].remember_connection(
+            next(s for s in self.app[ACCOUNTS_KEY].logins.values() if s["name"] == "admin"),
+            r"\\192.168.1.50\comics",
+            "nasuser",
+            "nas-secret",
+            save=True,
+        )
+        await self._api(
+            "/private-password", {"normal_pw": "test-password", "pw": "priv-secret-pw"}
+        )
+        # Reject collision with independent space password
+        await self._api(
+            "/admin",
+            {"action": "reset", "name": "admin", "pw": "priv-secret-pw"},
+            status=400,
+        )
+        # Valid self password change via /admin keeps session alive and preserves DEK
+        self_reset = await self._api(
+            "/admin", {"action": "reset", "name": "admin", "pw": "admin-new-pw"}
+        )
+        self.assertEqual(self_reset["self_name"], "admin")
+        adm_sess = next(
+            s for s in self.app[ACCOUNTS_KEY].logins.values() if s["name"] == "admin"
+        )
+        self.assertEqual(
+            self.app[ACCOUNTS_KEY].get_saved_password(
+                adm_sess, r"\\192.168.1.50\comics", "nasuser"
+            ),
+            "nas-secret",
+        )
+
+        # Anti-lockout: admin cannot self-delete, self-disable, or self-demote
+        await self._api("/admin", {"action": "delete", "name": "admin"}, status=400)
+        await self._api("/admin", {"action": "active", "name": "admin"}, status=400)
+        await self._api("/admin", {"action": "admin", "name": "admin"}, status=400)
+
+        # Admin renames self: admin -> chief
+        self_ren = await self._api(
+            "/admin", {"action": "rename", "name": "admin", "new_name": "chief"}
+        )
+        self.assertEqual(self_ren["self_name"], "chief")
+        self.assertEqual(self_ren["renamed"], {"old": "admin", "new": "chief"})
+        # Current session remains valid and authenticated as 'chief'
+        me_after = await self._api("/me")
+        self.assertEqual(me_after["name"], "chief")
+        # ensure_admin() must NOT recreate a new 'admin' user
+        self.assertTrue(self.app[ACCOUNTS_KEY].has_any_admin())
+        self.assertIsNone(self.app[ACCOUNTS_KEY].get_user("admin"))
+        self.assertIsNone(ensure_admin(self.app[CONFIG_KEY]))
+        self.assertIsNone(self.app[ACCOUNTS_KEY].get_user("admin"))
+
+        # Old admin password fails, new chief password works
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "chief", "pw": "test-password"}, status=403)
+        chief_me = await self._api("/signin", {"name": "chief", "pw": "admin-new-pw"})
+        self.assertEqual(chief_me["name"], "chief")
+
+        # Chief can also reset the other admin (robert) password
+        await self._api(
+            "/admin", {"action": "reset", "name": "robert", "pw": "robert-final-pw"}
+        )
+        await self._api("/exit", {})
+        await self._api("/signin", {"name": "robert", "pw": "robert-new-pw"}, status=403)
+        rob_me = await self._api("/signin", {"name": "robert", "pw": "robert-final-pw"})
+        self.assertEqual(rob_me["name"], "robert")
+
+    async def test_download_folder_and_archive_as_cbz(self) -> None:
+        from PIL import Image
+
+        dl_dir = self.local_root / "dl_test"
+        ch_dir = dl_dir / "folder_comic"
+        ch_dir.mkdir(parents=True)
+        for i in (1, 2):
+            buf = io.BytesIO()
+            Image.new("RGB", (40, 60), color=(i * 60, 100, 150)).save(buf, format="PNG")
+            (ch_dir / f"{i:02d}.png").write_bytes(buf.getvalue())
+        cbz_path = dl_dir / "pack_comic.cbz"
+        with zipfile.ZipFile(cbz_path, "w") as zf:
+            buf = io.BytesIO()
+            Image.new("RGB", (40, 60), color=(20, 200, 80)).save(buf, format="PNG")
+            zf.writestr("001.png", buf.getvalue())
+
+        await self._api("/signin", {"name": "admin", "pw": "test-password"})
+        await self._api("/connect", {"protocol": "local", "path": str(dl_dir)})
+        books_res = {}
+        for _ in range(50):
+            books_res = await self._api("/books?start=0")
+            if not books_res.get("busy"):
+                break
+            await asyncio.sleep(0.05)
+        by_name = {b[1]: b[0] for b in books_res["items"]}
+        self.assertIn("folder_comic", by_name)
+        self.assertIn("pack_comic.cbz", by_name)
+
+        # Folder comic is packed into a valid CBZ with Content-Length
+        r_folder = await self.client.get(
+            f"/download/book/{by_name['folder_comic']}", headers=self.headers
+        )
+        self.assertEqual(r_folder.status, 200)
+        self.assertIn("comicbook+zip", r_folder.headers.get("Content-Type", ""))
+        self.assertGreater(int(r_folder.headers.get("Content-Length", "0")), 0)
+        body_folder = await r_folder.read()
+        with zipfile.ZipFile(io.BytesIO(body_folder)) as zf:
+            self.assertEqual(sorted(zf.namelist()), ["0001.png", "0002.png"])
+
+        # Existing CBZ streams directly with ?format=cbz
+        r_cbz = await self.client.get(
+            f"/download/book/{by_name['pack_comic.cbz']}?format=cbz",
+            headers=self.headers,
+        )
+        self.assertEqual(r_cbz.status, 200)
+        body_cbz = await r_cbz.read()
+        with zipfile.ZipFile(io.BytesIO(body_cbz)) as zf:
+            self.assertEqual(zf.namelist(), ["001.png"])
+
 
 if __name__ == "__main__":
     unittest.main()

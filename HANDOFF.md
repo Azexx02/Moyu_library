@@ -9,12 +9,12 @@
 | 项目 | 当前值 |
 | --- | --- |
 | 仓库 | `https://github.com/Azexx02/Moyu_library.git`（`origin`） |
-| 主分支 | `main`（最新提交 `b68ab2b`） |
-| 最新标签 | **`v1.2.3`**（已推送，触发 GHCR 多架构镜像构建） |
+| 主分支 | `main`（发布目标 **`v1.3.0`**） |
+| 最新标签 | **`v1.3.0`**（推送后触发 GHCR 多架构镜像构建与 Android APK Release 上传） |
 | GHCR 镜像 | `ghcr.io/azexx02/moyu_library`（以及 `-web`、`-office`） |
 | 镜像架构 | `linux/amd64`, `linux/arm64`（仅在 `v*` 标签或手动 dispatch 时构建，见 `.github/workflows/docker-publish.yml`） |
-| 版本序列 | `v1.0.0` → `v1.0.1` → `v1.1.0` → `v1.1.1` → `v1.2.0` → `v1.2.1` → `v1.2.2` → `v1.2.3` |
-| 单测基线 | 86 tests OK（`skipped=1`，本机无 LibreOffice 跳过 1 个 Office 验证用例） |
+| 版本序列 | `v1.0.0` → `v1.0.1` → `v1.1.0` → `v1.1.1` → `v1.2.0` → `v1.2.1` → `v1.2.2` → `v1.2.3` → `v1.3.0` |
+| 单测基线 | Python 88 tests OK（`skipped=1`，本机无 LibreOffice 跳过 1 个 Office 用例）+ Android JVM 6 tests OK |
 
 ### 近期关键提交
 - `b68ab2b`（`v1.2.3`）：修复「继续阅读」退出到详情页（含阅读器 `详情` 快捷按钮）、自动翻译升级为「防抖 + 单并发锁 + 最新页优先 + 空闲续翻」、移除「预翻译后 3 页」、理顺 LaMa 勾选框文案。
@@ -172,5 +172,20 @@ git push origin main; git push origin v1.2.4
 ## 八、后续可选优化项
 
 - 若需为 `app.js` 的单并发自动翻译队列和 `openFromContinue()` 补齐自动化覆盖，可考虑引入轻量 Node / Playwright 冒烟脚本（不依赖重型浏览器常驻）。
-- 当前 `moyu/static/app.js` 体积约 5,100 行，后续功能继续增长时可评估按模块拆分静态 JS（需同步更新 `index.html`、`sw.js` 与 `SHA256SUMS`）。
+- 当前 `moyu/static/app.js` 体积约 5,400 行，后续功能继续增长时可评估按模块拆分静态 JS（需同步更新 `index.html`、`sw.js` 与 `SHA256SUMS`）。
 - 实机部署后可重点关注全页 LaMa（`max_side=2048`）在 4 GB 内存上限下的长条漫切片峰值内存，以及 `charspot_nano` vs `charspot_small` 的日漫竖排识别对比。
+
+## 九、近期新增特性（Android 手机客户端 / 移动端修复 / 管理员改名改密）
+
+- **Android 原生手机客户端（`android/`，包名 `com.moyu.reader`）**：
+  - 按用户要求不保留桌面客户端，桌面端直接使用网页；手机端采用 **Kotlin + Jetpack Compose 1.5.4 + Material 3 1.1.2**（AGP 8.2.0 / Gradle 8.2 / Kotlin 1.9.20 / SDK 34 / minSdk 26）。
+  - 支持通过 Android SAF 直接阅读**手机本地**漫画目录、`CBZ/ZIP`、`PDF`（原生 `PdfRenderer`）、`EPUB` 与 `TXT/MD`，含离线书架、继续阅读、收藏、书签、亮度/暖色护眼、音量键翻页、沉浸隐藏系统栏、以及内嵌 WebView 远程 MoyuWeb 多服务器切换。
+  - 新增远程书房**离线缓存（下载）**：`OfflineCacheManager` 接管 WebView 下载并支持从 `/books` 弹窗一键缓存原版 CBZ、已精译多语言版本及文档至 `filesDir/offline_cache/`（`file://` 零拷贝直读）；服务端 `GET /download/book/{key}` 支持将文件夹漫画与非 ZIP 压缩包（`?format=cbz`）实时打包为 CBZ 并返回 `Content-Length`。
+  - 构建：`android\gradlew.bat testDebugUnitTest assembleDebug`（产物 `android/app/build/outputs/apk/debug/app-debug.apk`，已在 `.gitignore` 与 `generate_checksums.py` 中排除）。
+- **手机端阅读器顶栏自动翻译防溢出修复**：
+  - `<= 900px` 下 `#transStatus` 改为顶栏下方居中悬浮胶囊，不挤占横向空间；`.readerNavTop` 与 `.readerNavTools` 增加横向滚动与最小宽度约束，`#title` 改为 `flex: 1 1 0; min-width: 0;`。
+- **管理员改用户名 / 改密码（支持自己与所有其他账号）**：
+  - `/admin` 新增 `action: "rename"`（原子迁移所有用户表、`libraries.allowed_users`、`book_variants.scope`、磁盘侧车目录与 `settings.primary_admin`，保留当前操作管理员会话），`action: "reset"` 允许管理员修改自己及他人密码（改自己时保留 `dek` 与已保存的远程连接密码）。
+  - `bootstrap_admin()` 与 `ensure_admin()` 改为检查 `has_any_admin()`，避免重命名 `admin` 后重启重新创建默认 `admin`。
+- **阅读器体验增强**：
+  - 沉浸模式（轻点画面中央 24% 或按 `H` 隐藏/显示工具栏）、点击底部页码 `#num` 或按 `G` 快速跳页、快捷键（`F`/`B`/`T`/`O`/`?`）与 `#shortcutsDialog`。

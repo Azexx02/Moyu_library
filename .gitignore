@@ -15,9 +15,9 @@ build/
 
 # Runtime state & secrets
 .env
-state/
-data/
-library/
+/state/
+/data/
+/library/
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
@@ -29,3 +29,10 @@ bootstrap
 Thumbs.db
 .vscode/
 .idea/
+
+# Android client build outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk

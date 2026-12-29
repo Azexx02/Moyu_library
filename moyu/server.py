@@ -6,9 +6,13 @@ import asyncio
 import collections
 import io
 import logging
+import os
+import re
 import ssl
+import tempfile
 import time
 import urllib.parse
+import zipfile
 from collections import OrderedDict
 from pathlib import Path
 from typing import AsyncIterator
@@ -76,6 +80,41 @@ def _optimize_page_image(data: bytes, mime: str) -> tuple[bytes, str]:
     except Exception:
         pass
     return data, mime
+
+_MIME_TO_EXT = {
+    "webp": "webp",
+    "jpeg": "jpg",
+    "png": "png",
+    "gif": "gif",
+    "avif": "avif",
+    "bmp": "bmp",
+}
+
+
+def _pack_book_to_cbz(lib: Library, book: object, max_bytes: int) -> Path:
+    """Pack a folder comic or non-ZIP archive into a temporary stored CBZ file."""
+    files = getattr(book, "files", [])
+    if not files:
+        raise ValueError("漫画没有可打包的页面。")
+    fd, tmp_name = tempfile.mkstemp(prefix="moyu_dl_", suffix=".cbz")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    total = 0
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as zf:
+            for idx in range(1, len(files) + 1):
+                raw = lib.read_page_bytes(book, idx)  # type: ignore[arg-type]
+                total += len(raw)
+                if total > max_bytes:
+                    raise ValueError(f"打包体积超过 {max_bytes // (1024 * 1024)} MiB 上限。")
+                mime = detect_image_mime(raw)
+                ext = _MIME_TO_EXT.get(mime, "bin")
+                zf.writestr(f"{idx:04d}.{ext}", raw)
+        return tmp_path
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
 
 logger = logging.getLogger("moyu.server")
 
@@ -287,13 +326,13 @@ def create_app(config: Config | None = None) -> web.Application:
     db = Database(cfg.state_dir)
     sysconfig = SystemConfigService(db, cfg)
     library_sources = LibrarySourceService(db, cfg)
-    accounts = AccountService(db, cfg, library_sources=library_sources)
     shelves = ShelfService(db)
-    documents = DocumentService(accounts, cfg)
     translator = TranslationService(db, cfg)
     variants = BookVariantService(
         db, translator, cfg.state_dir, max_upload_bytes=cfg.max_upload_bytes
     )
+    accounts = AccountService(db, cfg, library_sources=library_sources, variants=variants)
+    documents = DocumentService(accounts, cfg)
 
     attempts: dict[str, list[float]] = collections.defaultdict(list)
     image_limits = asyncio.Semaphore(16)
@@ -1017,10 +1056,48 @@ def create_app(config: Config | None = None) -> web.Application:
                 max_bytes = cfg.max_doc_bytes
             elif kind == "book":
                 book = lib.books.get(key)
-                if not book or book.kind != "archive":
-                    return fail("仅支持下载压缩包格式漫画。", 400)
-                target = book.path
+                if not book:
+                    return fail("漫画不存在。", 404)
                 max_bytes = cfg.max_archive_bytes
+                want_cbz = request.query.get("format", "").strip().lower() == "cbz"
+                ext = (
+                    ("." + book.path.rsplit(".", 1)[1].lower())
+                    if book.kind == "archive" and "." in book.path
+                    else ""
+                )
+                if book.kind == "folder" or (want_cbz and ext not in (".zip", ".cbz")):
+                    try:
+                        tmp_cbz = await asyncio.to_thread(
+                            _pack_book_to_cbz, lib, book, max_bytes
+                        )
+                    except ValueError as exc:
+                        return fail(str(exc), 413)
+                    raw_name = lib.backend_for(key).basename(book.path)
+                    stem = re.sub(
+                        r"\.(?:zip|cbz|rar|cbr|7z|cb7)$", "", raw_name, flags=re.IGNORECASE
+                    )
+                    cbz_name = urllib.parse.quote(f"{stem or key}.cbz")
+                    resp = web.StreamResponse(
+                        headers={
+                            "Content-Type": "application/vnd.comicbook+zip",
+                            "Content-Disposition": f"attachment; filename*=UTF-8''{cbz_name}",
+                            "Content-Length": str(tmp_cbz.stat().st_size),
+                            "Cache-Control": "no-store",
+                        }
+                    )
+                    await resp.prepare(request)
+                    try:
+                        with tmp_cbz.open("rb") as fh:
+                            while True:
+                                chunk = fh.read(256 * 1024)
+                                if not chunk:
+                                    break
+                                await resp.write(chunk)
+                        await resp.write_eof()
+                    finally:
+                        tmp_cbz.unlink(missing_ok=True)
+                    return resp
+                target = book.path
             else:
                 return fail("不支持的下载类型。", 400)
 
