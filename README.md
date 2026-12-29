@@ -2,7 +2,7 @@
 
 局域网私人漫画与文档阅读器，支持 **SMB 共享**、**本地目录**（含 Docker 挂载卷）、**WebDAV** 三种存储方式；支持 **ZIP / CBZ / RAR / CBR / 7Z / CB7 漫画压缩包直读**、**`ComicInfo.xml` / `info.json` 元数据刮削**、**EPUB 电子书（含插图）**、**PDF 目录大纲与全文搜索**、**Markdown 渲染编辑**、**机翻/本地优先的多引擎漫画内嵌翻译**、**收藏/书签/批量整理**、**跨设备进度同步与个人数据导出/导入**、**在线会话管理与审计日志**、**授权文件上传与原件下载**、**`.bak` 备份可视化管理**及 **PWA 桌面安装**。
 
-Docker 镜像已内置 **LibreOffice**、**Tesseract OCR（含日文横/竖排、中/英/韩）**、**7zip / bsdtar**、中文字体与时区数据，**宿主机无需额外安装任何组件**。支持**逻辑书库与多存储源一键无缝切换**及**双密码隐藏式独立空间**。
+Docker 镜像已内置 **LibreOffice**、**ONNX 漫画检测与 OCR 轻量包（气泡检测 + 日漫 `charspot_nano` + 中英多语 `ppocrv5`，约 35.5 MB）**、**霞鹜漫黑漫画字体**、**7zip / bsdtar**、中文字体与时区数据，**宿主机无需额外安装任何组件**。支持**逻辑书库与多存储源一键无缝切换**、**多语言嵌字/上传/下载版本**及**双密码隐藏式独立空间**。
 
 ## 目录结构
 
@@ -20,19 +20,26 @@ MoyuWeb/
 │   ├── library.py               # 目录与多格式压缩包扫描、侧车元数据刮削
 │   ├── shelves.py               # 书架、收藏、书签、批量整理、进度同步、导出/导入
 │   ├── documents.py             # TXT/MD/DOC/DOCX/PDF/EPUB 解析、插图、搜索、备份管理
-│   ├── translate.py             # 多引擎翻译（本地 OCR+机翻 / manga-image-translator / Vision LLM）
+│   ├── onnx_ocr.py              # 内置 ONNX 检测/OCR 与可选 charspot_small / 后台全页 LaMa 擦字
+│   ├── typeset.py               # 自适应横/竖排嵌字、字体校验与优先级、WebP 输出
+│   ├── translate.py             # 两层解耦翻译（识别层 + 翻译层）与共享翻译缓存
+│   ├── variants.py              # 侧车多语言版本（预翻译/嵌字/4 模式重嵌/上传/CBZ 下载）
+│   ├── sysconfig.py             # 管理中心热更新系统设置（反代/网段/WebDAV/日志）
 │   ├── convert.py               # 独立 LibreOffice 转换服务（仅依赖标准库）
 │   ├── server.py                # aiohttp Web 应用工厂、上传下载与安全中间件
 │   ├── entrypoint.py            # 容器/CLI 启动入口（证书/管理员初始化、reset-password、健康检查）
 │   └── static/                  # 格式化后的前端静态资源与 PWA 清单
 ├── deploy/systemd/              # Ubuntu 24.04 裸机 systemd 部署
-├── scripts/generate_checksums.py
+├── scripts/
+│   ├── generate_checksums.py    # 重新生成 SHA256SUMS
+│   └── prefetch_onnx_models.py  # 构建镜像时预下载并校验 ONNX 入门包与内置漫画字体
 ├── tests/                       # 单元测试与端到端测试
 ├── wheels/                      # 离线安装用 Python 依赖包（Linux x86_64 cp312）
 ├── Dockerfile                   # 默认 all-in-one 单容器
 ├── docker-compose.yml           # 默认单容器一体化部署
 ├── docker-compose.isolated.yml  # 可选双容器安全隔离部署
 ├── .env.example                 # 环境变量模板
+├── HANDOFF.md                   # 项目交接与维护指南
 ├── pyproject.toml
 ├── requirements.txt
 ├── requirements-offline.txt
@@ -104,12 +111,12 @@ docker compose up -d
 ## 二、漫画阅读与多引擎翻译
 
 - **翻页模式齐全**：默认保留**左右翻页**（支持 `右翻左` / `左翻右` 方向开关、点击左右半区、滑动、方向键、空格与滚轮），可按需开启 **`条漫`** 竖向连续滚动与 **`首单`**（双页首页居中对齐），自动预加载后 3 页。
-- **画面调节与自动翻页**：顶部「显示」面板支持 **亮度、暖色护眼、缩放、自动翻页** 及 **预翻译后 3 页**。
-- **多引擎内嵌翻译**（「管理 → 漫画内嵌翻译设置」）：
-  1. **本地 OCR + 机翻 API（默认推荐，无风控）**：内置 Tesseract OCR（日文横/竖排、中/英/韩），支持 **DeepLX / DeepL / LibreTranslate / 百度翻译 / Google 机翻（免 Key） / 本地纯文本 LLM（SakuraLLM / Ollama）**。
-  2. **`manga-image-translator` HTTP 服务**：原位去字嵌字，直接显示译图。
-  3. **视觉大模型 Vision LLM（备选）**：兼容任意 OpenAI Vision API。
-  - 支持 **点击任意译文气泡手动校对/删除** 并回写 SQLite 缓存。
+- **画面调节与自动翻页**：顶部「显示」面板支持 **亮度、暖色护眼、缩放、画质、译文样式与自动翻页**；阅读器开启「自动译」后采用**防抖 + 单并发锁 + 最新页优先 + 空闲连续向后预翻**策略（避免快速连翻打爆请求）。
+- **两层解耦翻译与多语言版本**（「管理中心 → 翻译与日志」）：
+  1. **第一层（识别/擦字）**：内置 **ONNX 轻量识别包**（支持按需下载高精度 `charspot_small` 与后台全页 **LaMa** 擦字模型），也支持 **`vision_llm`**（全语种看图识别+翻译）与 **`manga_translator`** 外置服务。
+  2. **第二层（翻译，均需自建或填 API）**：支持 **DeepLX / DeepL / LibreTranslate / 百度翻译 / Google 机翻（免 Key） / 文本大模型（SakuraLLM / Ollama / OpenAI 兼容）**。
+  - **整本预翻译**：后台直接写入共享翻译缓存，进漫画点「翻译」或开「自动译」即刻命中。
+  - **多语言嵌字版 / 上传与下载**：支持后台擦字嵌字（可选 LaMa AI 或纯底色覆盖）、阅读器单页「校对重嵌」、4 种重嵌/重译模式（仅重嵌修改页 / 全部重新嵌字 / 全部重新翻译 / 全部重翻并重新嵌字）、上传其他语言压缩包（`ZIP/CBZ/RAR/CBR/7Z/CB7`），以及 **CBZ 打包下载**；原书文件始终只读保护。
 
 ---
 
@@ -128,7 +135,7 @@ docker compose up -d
 ```bash
 python3 deploy/systemd/install.py --check
 sudo apt update
-sudo apt install python3.12-venv libreoffice-writer fonts-noto-cjk 7zip libarchive-tools tesseract-ocr tesseract-ocr-jpn tesseract-ocr-jpn-vert tesseract-ocr-chi-sim tesseract-ocr-chi-tra tesseract-ocr-eng tesseract-ocr-kor
+sudo apt install python3.12-venv libreoffice-writer fonts-noto-cjk 7zip libarchive-tools
 sudo /usr/bin/python3 deploy/systemd/install.py 192.168.1.10
 ```
 
